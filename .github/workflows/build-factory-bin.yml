@@ -16,6 +16,15 @@ on:
         required: false
         default: "25"
         type: string
+      wake_mode:
+        description: "Wake mode: 0 = Template/3-take, 1 = Edge Impulse, 2 = Manual/Serial"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+          - "2"
   push:
     branches: [ main ]
 
@@ -57,7 +66,7 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: esp32-3.1.1-u8g2-v1-${{ hashFiles('**/*.ino', '**/*.h') }}
+          key: esp32-3.1.1-u8g2-v2-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
 
       - name: Install ESP32 core & libraries
         run: |
@@ -68,38 +77,60 @@ jobs:
           arduino-cli core install esp32:esp32@3.1.1
           arduino-cli lib install "U8g2" "Adafruit GFX Library" "Adafruit SSD1306" "ArduinoJson"
 
+          shopt -s nullglob
+          ei_zips=( ./*.zip ./libs/*.zip ./libraries/*.zip )
+          for z in "${ei_zips[@]}"; do
+            echo "Installing Edge Impulse library ZIP: $z"
+            arduino-cli lib install --zip-path "$z"
+          done
+
       - name: Stage sketch & apply dispatch overrides
         shell: bash
         run: |
           set -e
-          mkdir -p build/JarvisGemini build/out
+          rm -rf build/out build/Jarvis
+          mkdir -p build/Jarvis build/out
+
           shopt -s nullglob
           files=( ./*.ino ./*.h )
           test "${#files[@]}" -gt 0
-          cp "${files[@]}" build/JarvisGemini/
+          cp "${files[@]}" build/Jarvis/
 
           OLED_DRV="${{ inputs.oled_driver || '1' }}"
           VOL_PCT="${{ inputs.volume_percent || '25' }}"
+          WAKE_CFG="${{ inputs.wake_mode || '0' }}"
 
           if [[ ! "$VOL_PCT" =~ ^[0-9]+$ ]] || (( VOL_PCT < 1 || VOL_PCT > 100 )); then
             echo "Invalid volume_percent: $VOL_PCT"
             exit 1
           fi
 
-          if [[ -f build/JarvisGemini/Settings.h ]]; then
-            sed -i -E "s/#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+[01]/#define OLED_DRIVER_SH1106 ${OLED_DRV}/g" build/JarvisGemini/Settings.h
-            sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" build/JarvisGemini/Settings.h
+          if [[ -f build/Jarvis/Settings.h ]]; then
+            sed -i -E "s/(#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+)[01]/\1${OLED_DRV}/g" build/Jarvis/Settings.h
+            sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" build/Jarvis/Settings.h
+            sed -i -E "s/(#define[[:space:]]+WAKE_MODE[[:space:]]+)[012]/\1${WAKE_CFG}/g" build/Jarvis/Settings.h
           fi
+
+          if [[ -f build/Jarvis/Jarvis.ino ]]; then
+            SKETCH_PATH="build/Jarvis/Jarvis.ino"
+          elif [[ -f build/Jarvis/JarvisGemini.ino ]]; then
+            SKETCH_PATH="build/Jarvis/JarvisGemini.ino"
+          else
+            SKETCH_PATH="$(ls build/Jarvis/*.ino | head -n 1)"
+          fi
+          echo "SKETCH_PATH=$SKETCH_PATH" >> "$GITHUB_ENV"
 
       - name: Compile sketch
         run: |
           set -e
+          OLED_DRV="${{ inputs.oled_driver || '1' }}"
+          WAKE_CFG="${{ inputs.wake_mode || '0' }}"
           arduino-cli compile \
             --fqbn esp32:esp32:esp32:FlashSize=4M,PartitionScheme=default \
             --warnings default \
-            --build-property "compiler.cpp.extra_flags=-DOLED_DRIVER_SH1106=${{ inputs.oled_driver || '1' }}" \
+            --build-property "compiler.cpp.extra_flags=-DOLED_DRIVER_SH1106=${OLED_DRV} -DWAKE_MODE=${WAKE_CFG}" \
             --output-dir build/out \
-            build/JarvisGemini/JarvisGemini.ino
+            "$SKETCH_PATH"
 
       - name: Merge into factory.bin (0x0)
         shell: bash
