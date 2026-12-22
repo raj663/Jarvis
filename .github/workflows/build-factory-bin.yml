@@ -2,8 +2,26 @@ name: Build ESP32 Factory BIN
 
 on:
   workflow_dispatch:
+    inputs:
+      oled_driver:
+        description: "OLED driver: 1 = SH1106 (U8g2), 0 = SSD1306 (Adafruit)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
+      volume_percent:
+        description: "Safe I2S output volume (1-100)"
+        required: false
+        default: "25"
+        type: string
   push:
     branches: [ main ]
+
+concurrency:
+  group: esp32-factory-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -16,7 +34,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install esptool
+
+      - name: Install esptool
+        run: |
+          python -m pip install --upgrade pip
+          pip install "esptool>=4.8,<5.0"
 
       - name: Install Arduino CLI
         shell: bash
@@ -29,29 +51,70 @@ jobs:
           sudo mv /tmp/acli/arduino-cli /usr/local/bin/arduino-cli
           arduino-cli version
 
+      - name: Cache Arduino cores & libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: esp32-3.1.1-u8g2-v1-${{ hashFiles('**/*.ino', '**/*.h') }}
+
       - name: Install ESP32 core & libraries
         run: |
-          arduino-cli config init
+          set -e
+          arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.1.1
-          arduino-cli lib install "Adafruit SSD1306" "Adafruit GFX Library" "ArduinoJson"
+          arduino-cli lib install "U8g2" "Adafruit GFX Library" "Adafruit SSD1306" "ArduinoJson"
+
+      - name: Stage sketch & apply dispatch overrides
+        shell: bash
+        run: |
+          set -e
+          mkdir -p build/JarvisGemini build/out
+          shopt -s nullglob
+          files=( ./*.ino ./*.h )
+          test "${#files[@]}" -gt 0
+          cp "${files[@]}" build/JarvisGemini/
+
+          OLED_DRV="${{ inputs.oled_driver || '1' }}"
+          VOL_PCT="${{ inputs.volume_percent || '25' }}"
+
+          if [[ ! "$VOL_PCT" =~ ^[0-9]+$ ]] || (( VOL_PCT < 1 || VOL_PCT > 100 )); then
+            echo "Invalid volume_percent: $VOL_PCT"
+            exit 1
+          fi
+
+          if [[ -f build/JarvisGemini/Settings.h ]]; then
+            sed -i -E "s/#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+[01]/#define OLED_DRIVER_SH1106 ${OLED_DRV}/g" build/JarvisGemini/Settings.h
+            sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" build/JarvisGemini/Settings.h
+          fi
 
       - name: Compile sketch
         run: |
-          mkdir -p build/JarvisGemini build/out
-          cp ./*.ino ./*.h build/JarvisGemini/
+          set -e
           arduino-cli compile \
             --fqbn esp32:esp32:esp32:FlashSize=4M,PartitionScheme=default \
+            --warnings default \
+            --build-property "compiler.cpp.extra_flags=-DOLED_DRIVER_SH1106=${{ inputs.oled_driver || '1' }}" \
             --output-dir build/out \
             build/JarvisGemini/JarvisGemini.ino
 
       - name: Merge into factory.bin (0x0)
+        shell: bash
         run: |
+          set -e
           BOOT_BIN=$(find build/out -name "*.bootloader.bin" | head -n 1)
           PART_BIN=$(find build/out -name "*.partitions.bin" | head -n 1)
           APP_BIN=$(find build/out -name "*.ino.bin" | head -n 1)
           BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | head -n 1)
+
+          test -n "$BOOT_BIN" && test -f "$BOOT_BIN"
+          test -n "$PART_BIN" && test -f "$PART_BIN"
+          test -n "$APP_BIN" && test -f "$APP_BIN"
+          test -n "$BOOT_APP0" && test -f "$BOOT_APP0"
+
           python -m esptool --chip esp32 merge_bin -o build/out/factory.bin \
             --flash_mode dio --flash_freq 40m --flash_size 4MB \
             0x1000 "$BOOT_BIN" \
@@ -59,11 +122,14 @@ jobs:
             0xe000 "$BOOT_APP0" \
             0x10000 "$APP_BIN"
 
+          ls -lh build/out/factory.bin "$APP_BIN"
+
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: esp32-factory-bin
+          if-no-files-found: error
+          retention-days: 14
           path: |
             build/out/factory.bin
             build/out/*.ino.bin
-            
