@@ -66,7 +66,7 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: esp32-3.1.1-u8g2-v2-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
+          key: esp32-3.1.1-u8g2-v3-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
 
       - name: Install ESP32 core & libraries
         run: |
@@ -88,13 +88,32 @@ jobs:
         shell: bash
         run: |
           set -e
-          rm -rf build/out build/Jarvis
-          mkdir -p build/Jarvis build/out
+          rm -rf build/out build/sketch_stage build/Jarvis build/JarvisGemini
+          mkdir -p build/sketch_stage build/out
+
+          INO_SRC=""
+          for candidate in "./Jarvis.ino" "./JarvisGemini.ino"; do
+            if [[ -f "$candidate" ]]; then
+              INO_SRC="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$INO_SRC" ]]; then
+            INO_SRC="$(find . -maxdepth 3 -name '*.ino' ! -path './build/*' | head -n 1)"
+          fi
+          test -n "$INO_SRC" || { echo "No .ino file found in repo"; exit 1; }
+
+          SRC_DIR="$(dirname "$INO_SRC")"
+          INO_NAME="$(basename "$INO_SRC")"
+          SKETCH_NAME="${INO_NAME%.ino}"
+          SKETCH_DIR="build/sketch_stage/${SKETCH_NAME}"
+          mkdir -p "$SKETCH_DIR"
 
           shopt -s nullglob
-          files=( ./*.ino ./*.h )
-          test "${#files[@]}" -gt 0
-          cp "${files[@]}" build/Jarvis/
+          src_files=( "$SRC_DIR"/*.ino "$SRC_DIR"/*.h )
+          root_headers=( ./*.h )
+          if (( ${#src_files[@]} > 0 )); then cp "${src_files[@]}" "$SKETCH_DIR/"; fi
+          if (( ${#root_headers[@]} > 0 )); then cp "${root_headers[@]}" "$SKETCH_DIR/"; fi
 
           OLED_DRV="${{ inputs.oled_driver || '1' }}"
           VOL_PCT="${{ inputs.volume_percent || '25' }}"
@@ -105,20 +124,14 @@ jobs:
             exit 1
           fi
 
-          if [[ -f build/Jarvis/Settings.h ]]; then
-            sed -i -E "s/(#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+)[01]/\1${OLED_DRV}/g" build/Jarvis/Settings.h
-            sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" build/Jarvis/Settings.h
-            sed -i -E "s/(#define[[:space:]]+WAKE_MODE[[:space:]]+)[012]/\1${WAKE_CFG}/g" build/Jarvis/Settings.h
+          if [[ -f "${SKETCH_DIR}/Settings.h" ]]; then
+            sed -i -E "s/(#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+)[01]/\1${OLED_DRV}/g" "${SKETCH_DIR}/Settings.h"
+            sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" "${SKETCH_DIR}/Settings.h"
+            sed -i -E "s/(#define[[:space:]]+WAKE_MODE[[:space:]]+)[012]/\1${WAKE_CFG}/g" "${SKETCH_DIR}/Settings.h"
           fi
 
-          if [[ -f build/Jarvis/Jarvis.ino ]]; then
-            SKETCH_PATH="build/Jarvis/Jarvis.ino"
-          elif [[ -f build/Jarvis/JarvisGemini.ino ]]; then
-            SKETCH_PATH="build/Jarvis/JarvisGemini.ino"
-          else
-            SKETCH_PATH="$(ls build/Jarvis/*.ino | head -n 1)"
-          fi
-          echo "SKETCH_PATH=$SKETCH_PATH" >> "$GITHUB_ENV"
+          echo "SKETCH_PATH=${SKETCH_DIR}/${INO_NAME}" >> "$GITHUB_ENV"
+          ls -la "$SKETCH_DIR"
 
       - name: Compile sketch
         run: |
