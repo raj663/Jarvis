@@ -4,13 +4,22 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Wire.h>
-#include <Adafruit_SSD1306.h>
 #include <ESP_I2S.h>
 #include <Preferences.h>
 #include <esp_log.h>
 #include <esp_crt_bundle.h>
 #include <mbedtls/base64.h>
 #include "Settings.h"
+
+#ifndef OLED_DRIVER_SH1106
+#define OLED_DRIVER_SH1106 1
+#endif
+
+#if OLED_DRIVER_SH1106
+#include <U8g2lib.h>
+#else
+#include <Adafruit_SSD1306.h>
+#endif
 
 #if WAKE_MODE == 0
 #include "Templates.h"
@@ -21,10 +30,16 @@ static Templates::Take take;
 static int retries = 0;
 #endif
 
-// ESP32 Arduino Core 3.1.1 compatible (0-arg constructors)
+// ESP32 Arduino Core 3.1.1 compatible (0-arg I2S constructors)
 static I2SClass mic;
 static I2SClass amp;
+
+#if OLED_DRIVER_SH1106
+static U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2Panel(U8G2_R0, U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
+#else
 static Adafruit_SSD1306 panel(128, 64, &Wire, -1);
+#endif
+
 static WebServer portal(80);
 static DNSServer dnsServer;
 static bool hotspotActive = false;
@@ -37,7 +52,8 @@ static String ledCmdMode = "off"; // on, off, blink
 static unsigned long lastLedBlink = 0;
 static bool ledBlinkState = false;
 
-static bool displayOK = false, hardware = false, meter = false;
+bool displayOK = false;
+static bool hardware = false, meter = false;
 static int16_t frame[256];
 static int32_t rx[512];
 static int16_t tx[1024];
@@ -188,7 +204,7 @@ static void echoTest() {
 static void setupPortalRoutes() {
   portal.on("/", HTTP_GET, []() {
     String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                  "<title>Jarvis ESP32 Setup</title></head><body style='font-family:sans-serif;max-width:420px;margin:20px auto'>"
+                  "<title>Jarvis ESP32 Setup</title></head><body style='font-family:sans-serif;max-width:440px;margin:20px auto'>"
                   "<h2>Jarvis AI Setup</h2>"
                   "<form method='POST' action='/save'>"
                   "<label>Wi-Fi SSID</label><br><input name='ssid' style='width:100%' value='" + jsonEscape(cfgWifiSsid) + "' required><br><br>"
@@ -198,6 +214,9 @@ static void setupPortalRoutes() {
                   "<button type='submit' style='padding:10px 18px'>Save & Reboot</button></form>"
                   "<hr><h3>Controls</h3>"
                   "<p>GPIO 18 LED: <a href='/led?state=on'>ON</a> | <a href='/led?state=off'>OFF</a> | <a href='/led?state=blink'>BLINK</a></p>"
+                  "<p>Display Mood: <a href='/face?mood=rest'>REST</a> | <a href='/face?mood=listen'>LISTEN</a> | "
+                  "<a href='/face?mood=think'>THINK</a> | <a href='/face?mood=talk'>TALK</a> | "
+                  "<a href='/face?mood=smile'>SMILE</a> | <a href='/face?mood=sleep'>SLEEP</a> | <a href='/face?mood=demo'>DEMO</a></p>"
                   "<p>Action: <a href='/ask'>Talk Now</a> | <a href='/status'>Status JSON</a></p>"
                   "</body></html>";
     portal.send(200, "text/html", html);
@@ -223,11 +242,37 @@ static void setupPortalRoutes() {
     portal.send(200, "application/json", "{\"led18\":\"" + jsonEscape(ledCmdMode) + "\"}");
   });
 
+  portal.on("/face", HTTP_GET, []() {
+    String mood = portal.arg("mood");
+    mood.toLowerCase();
+    if (mood == "rest") statusFace("READY", Face::Rest, false);
+    else if (mood == "listen") statusFace("LISTENING", Face::Listen, true);
+    else if (mood == "think") statusFace("THINKING", Face::Think, false);
+    else if (mood == "talk") statusFace("SPEAKING", Face::Talk, false);
+    else if (mood == "smile") statusFace("READY", Face::Smile, false);
+    else if (mood == "sleep") statusFace("SLEEP", Face::Sleep, false);
+    else if (mood == "demo") {
+      portal.send(200, "application/json", "{\"face\":\"demo\"}");
+      demo();
+      return;
+    } else {
+      portal.send(400, "application/json", "{\"error\":\"unknown mood\"}");
+      return;
+    }
+    portal.send(200, "application/json", "{\"face\":\"" + jsonEscape(mood) + "\"}");
+  });
+
   portal.on("/status", HTTP_GET, []() {
     String ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
     String json = "{\"wifi\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
-                  ",\"ip\":\"" + jsonEscape(ip) + "\",\"model\":\"" + jsonEscape(cfgGeminiModel) +
-                  "\",\"led18\":\"" + jsonEscape(ledCmdMode) + "\"}";
+                  ",\"ip\":\"" + jsonEscape(ip) +
+                  "\",\"model\":\"" + jsonEscape(cfgGeminiModel) +
+                  "\",\"led18\":\"" + jsonEscape(ledCmdMode) +
+                  "\",\"display\":" + String(displayOK ? "true" : "false") +
+                  ",\"connected\":" + String(Cloud::connected ? "true" : "false") +
+                  ",\"paused\":" + String(Cloud::paused ? "true" : "false") +
+                  ",\"lastError\":\"" + jsonEscape(String(Cloud::lastError)) +
+                  "\",\"wsClose\":\"" + jsonEscape(String(Cloud::lastCloseReason)) + "\"}";
     portal.send(200, "application/json", json);
   });
 
@@ -300,6 +345,26 @@ static void ask(bool manual = false) {
   idle();
 }
 
+static void initDisplayHardware() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(100000);
+  Wire.beginTransmission(OLED_ADDRESS);
+  bool found = (Wire.endTransmission() == 0);
+
+#if OLED_DRIVER_SH1106
+  u8g2Panel.setI2CAddress(OLED_ADDRESS << 1);
+  displayOK = found && u8g2Panel.begin();
+#else
+  displayOK = found && panel.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS, false, false);
+  if (displayOK) {
+    panel.ssd1306_command(SSD1306_SETCONTRAST);
+    panel.ssd1306_command(0x8F);
+  }
+#endif
+
+  if (!displayOK) Serial.println("OLED unavailable. Continuing without display.");
+}
+
 static void startJarvis() {
   Serial.begin(115200);
   delay(400);
@@ -309,17 +374,9 @@ static void startJarvis() {
   digitalWrite(LED_CMD_PIN, LOW);
 
   loadConfig();
-
-  Wire.begin(OLED_SDA, OLED_SCL);
-  Wire.beginTransmission(OLED_ADDRESS);
-  if (Wire.endTransmission() == 0)
-    displayOK = panel.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS, false, false);
-  if (!displayOK) Serial.println("OLED unavailable. Continuing without display.");
+  initDisplayHardware();
   esp_log_level_set("TRANSPORT_WS", ESP_LOG_NONE);
-  if (displayOK) {
-    panel.ssd1306_command(SSD1306_SETCONTRAST);
-    panel.ssd1306_command(0x8F);
-  }
+
   Screen::begin();
   show("JARVIS V4");
   delay(860);
@@ -459,3 +516,4 @@ static void runJarvis() {
   if (status == JarvisWake::Error) { show("MODEL ERROR"); delay(1200); idle(); }
 #endif
 }
+
