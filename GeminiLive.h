@@ -18,6 +18,7 @@ static int frameLeft = 0;
 static const char* reason = nullptr;
 static const char* lastError = "none";
 static char lastCloseReason[128] = "";
+static int lastCloseCode = 0;
 
 static const char* failure(const char* label) {
   reason = label;
@@ -30,7 +31,7 @@ static bool sendFrame(int op, char* data, int n) {
 
 static bool message(const char* s) {
   size_t n = strlen(s);
-  if (n >= sizeof(io)) return false;
+  if (n == 0 || n >= sizeof(io)) return false;
   memcpy(io, s, n);
   return sendFrame(1, io, n);
 }
@@ -82,10 +83,10 @@ static bool allowed(bool manual) {
 
 static bool fail(const char* why) {
   lastError = why;
-  if (!strcmp(why, "GEMINI LIMIT") || !strcmp(why, "CHECK API KEY") || !strcmp(why, "KEY OR MODEL")) {
+  if (!strcmp(why, "GEMINI LIMIT") || !strcmp(why, "CHECK API KEY")) {
     paused = true;
     pausedAt = millis();
-    Serial.printf("Auto wake paused (%s). Check key, model and quota.\n", why);
+    Serial.printf("Auto wake paused (%s). Check key and quota.\n", why);
   }
   show(why);
   return false;
@@ -100,6 +101,7 @@ static Event receive() {
   int op = esp_transport_ws_get_read_opcode(ws);
   if (op == 8) {
     int code = n >= 2 ? ((uint8_t)io[0] * 256 + (uint8_t)io[1]) : 1005;
+    lastCloseCode = code;
     char rawWhy[126] = {};
     char lowWhy[126] = {};
     if (n > 2) {
@@ -151,12 +153,12 @@ static bool waitFor(Event expected) {
   return fail("SERVER TIMEOUT");
 }
 
-static bool connectLive() {
-  if (connected) return true;
+static bool connectLiveWithModel(const String& rawModel) {
   closeSession();
   frameLeft = 0;
-  decoder.beginTurn();
+  lastCloseCode = 0;
   lastCloseReason[0] = 0;
+  decoder.beginTurn();
 
   tls = esp_transport_ssl_init();
   if (!tls) { failure("LOW MEMORY"); return false; }
@@ -165,9 +167,14 @@ static bool connectLive() {
   if (!ws) { closeSession(); failure("LOW MEMORY"); return false; }
 
   static char wsPath[512];
-  snprintf(wsPath, sizeof(wsPath),
-           "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
-           cfgGeminiKey.c_str());
+  int pLen = snprintf(wsPath, sizeof(wsPath),
+                      "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
+                      cfgGeminiKey.c_str());
+  if (pLen <= 0 || pLen >= (int)sizeof(wsPath)) {
+    closeSession();
+    failure("PATH TOO LONG");
+    return false;
+  }
 
   esp_transport_ws_config_t conf = {};
   conf.ws_path = wsPath;
@@ -190,19 +197,24 @@ static bool connectLive() {
   connected = true;
   opened = millis();
 
-  String modelId = cfgGeminiModel;
+  String modelId = rawModel;
   modelId.trim();
   if (modelId.startsWith("models/")) modelId.remove(0, 7);
   if (modelId.length() == 0) modelId = J_MODEL;
 
   static char dynamicSetup[1024];
-  snprintf(dynamicSetup, sizeof(dynamicSetup),
-           "{\"setup\":{\"model\":\"models/%s\","
-           "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
-           "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"%s\"}}}},"
-           "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
-           "\"systemInstruction\":{\"parts\":[{\"text\":\"You are Jarvis, a calm, witty AI desk assistant. Respond concisely in the language used. Keep answers under 30 words.\"}]}}}",
-           modelId.c_str(), J_VOICE);
+  int sLen = snprintf(dynamicSetup, sizeof(dynamicSetup),
+                      "{\"setup\":{\"model\":\"models/%s\","
+                      "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
+                      "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"%s\"}}}},"
+                      "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
+                      "\"systemInstruction\":{\"parts\":[{\"text\":\"You are Jarvis, a calm, witty AI desk assistant. Respond concisely in the language used. Keep answers under 30 words.\"}]}}}",
+                      modelId.c_str(), J_VOICE);
+  if (sLen <= 0 || sLen >= (int)sizeof(dynamicSetup)) {
+    closeSession();
+    failure("SETUP TOO LONG");
+    return false;
+  }
 
   if (!message(dynamicSetup)) {
     closeSession();
@@ -216,8 +228,28 @@ static bool connectLive() {
   return true;
 }
 
+static bool connectLive() {
+  if (connected) return true;
+  if (connectLiveWithModel(cfgGeminiModel)) return true;
+
+  // One automatic fallback across fetched models if the selected model is rejected
+  if (lastCloseCode == 1008 || lastCloseCode == 1007 || !strcmp(lastError, "KEY OR MODEL")) {
+    for (int i = 0; i < fetchedModelCount; i++) {
+      if (fetchedModels[i] == cfgGeminiModel) continue;
+      if (fetchedModels[i].indexOf("live") < 0 && fetchedModels[i].indexOf("audio") < 0) continue;
+      Serial.println("Retrying Gemini Live with fetched model: " + fetchedModels[i]);
+      if (connectLiveWithModel(fetchedModels[i])) {
+        cfgGeminiModel = fetchedModels[i];
+        saveConfig(cfgWifiSsid, cfgWifiPass, cfgGeminiKey, cfgGeminiModel);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static float roomLevel() {
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   if (trained) return wake.floor;
 #endif
   float sample[12];
@@ -262,7 +294,8 @@ static bool sendMic() {
   return true;
 }
 
-static bool question() {
+static bool question(bool manual = false) {
+  (void)manual;
   reason = nullptr;
   decoder.beginTurn();
   if (!Speaker::begin()) return fail("LOW MEMORY");
@@ -287,11 +320,12 @@ static bool question() {
   if (!FOLLOW_UP_SECONDS) closeSession();
   if (!decoder.heard) {
     closeSession();
-    return fail("PLEASE REPEAT");
+    return fail("NO AUDIO");
   }
   Serial.printf("First audio %lu ms after speech\n", (unsigned long)(Speaker::firstAt - end));
   lastError = "none";
   lastCloseReason[0] = 0;
+  lastCloseCode = 0;
   paused = false;
   statusFace("READY", Face::Smile);
   delay(680);
