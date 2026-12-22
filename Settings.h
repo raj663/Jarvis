@@ -7,17 +7,20 @@ constexpr int LED_CMD_PIN = 18;   // Voice command / status LED
 constexpr int LED_PIN = 2;        // Built-in D2 / Mic listening LED
 constexpr int OLED_ADDRESS = 0x3C;
 
+// OLED driver selection: 0 = SSD1306 (Adafruit_SSD1306), 1 = SH1106 (if white/garbled screen)
+#define OLED_DRIVER_SH1106 0
+
 // Default fallback values (can be updated via Wi-Fi Setup Portal at 192.168.4.1)
 #define J_WIFI_NAME ""
 #define J_WIFI_PASS ""
 #define J_GEMINI_KEY ""
-#define J_MODEL "gemini-2.5-flash"
+#define J_MODEL "gemini-2.5-flash-native-audio-preview-12-2025"
 #define J_VOICE "Charon"
 
 constexpr unsigned FOLLOW_UP_SECONDS = 35;
 constexpr int END_PAUSE_MS = 720;
 constexpr int FACE_FPS = 12;
-constexpr int VOLUME_PERCENT = 65;
+constexpr int VOLUME_PERCENT = 25;   // Safe start to avoid ultrasonic/high-pitched whine
 constexpr int MIC_SHIFT = 13;
 constexpr float MATCH_LIMIT = 0.48f;
 constexpr int QUESTION_SECONDS = 7;
