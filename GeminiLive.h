@@ -1,0 +1,259 @@
+#pragma once
+#include <esp_transport_ssl.h>
+#include <esp_transport_ws.h>
+#include "LiveDecoder.h"
+#include "Playback.h"
+
+namespace Cloud {
+using namespace Live;
+static esp_transport_handle_t tls = nullptr, ws = nullptr;
+static char io[2350];
+static Decoder decoder(Speaker::enqueue);
+static bool connected = false, paused = false;
+static uint32_t lastDone = 0, lastPoll = 0, pausedAt = 0, opened = 0;
+static int frameLeft = 0;
+static const char* reason = nullptr;
+static const char* lastError = "none";
+
+static const char* failure(const char* label) {
+  reason = label;
+  return label;
+}
+static bool sendFrame(int op, char* data, int n) {
+  return ws && esp_transport_ws_send_raw(ws, ws_transport_opcodes_t(0x80 | op), data, n, 4000) == n;
+}
+static bool message(const char* s) {
+  size_t n = strlen(s);
+  if (n >= sizeof(io)) return false;
+  memcpy(io, s, n);
+  return sendFrame(1, io, n);
+}
+static void closeSession() {
+  if (ws) {
+    if (connected) {
+      char code[] = {3, char(232)};
+      sendFrame(8, code, 2);
+    }
+    esp_transport_close(ws);
+    esp_transport_destroy(ws);
+    ws = nullptr;
+  }
+  if (tls) {
+    esp_transport_destroy(tls);
+    tls = nullptr;
+  }
+  connected = false;
+  frameLeft = 0;
+  lastDone = 0;
+}
+static bool cancelPressed() { return false; }
+
+static void idlePoll() {
+  if (!connected) return;
+  if (!FOLLOW_UP_SECONDS || millis() - lastDone >= FOLLOW_UP_SECONDS * 1000 ||
+      millis() - opened > 360000 || WiFi.status() != WL_CONNECTED) {
+    closeSession();
+    return;
+  }
+  if (millis() - lastPoll < 250) return;
+  lastPoll = millis();
+  if (esp_transport_poll_read(ws, 0) != 0) closeSession();
+}
+
+static bool allowed(bool manual) {
+  if (!paused) return true;
+  if (!manual) return false;
+  if (!strcmp(lastError, "GEMINI LIMIT") && millis() - pausedAt < 60000) {
+    show("WAIT 60 SECONDS");
+    delay(1100);
+    return false;
+  }
+  paused = false;
+  return true;
+}
+
+static bool fail(const char* why) {
+  lastError = why;
+  if (!strcmp(why, "GEMINI LIMIT") || !strcmp(why, "CHECK API KEY") || !strcmp(why, "KEY OR MODEL")) {
+    paused = true;
+    pausedAt = millis();
+    Serial.println("Auto wake paused. Check key, model and quota.");
+  }
+  show(why);
+  return false;
+}
+
+static Event receive() {
+  int ready = esp_transport_poll_read(ws, 120);
+  if (ready < 0) { failure("CONNECTION LOST"); return Blocked; }
+  if (!ready) return More;
+  int n = esp_transport_read(ws, io, sizeof io, 2500);
+  if (n < 0) { failure("CONNECTION LOST"); return Blocked; }
+  int op = esp_transport_ws_get_read_opcode(ws);
+  if (op == 8) {
+    int code = n >= 2 ? ((uint8_t)io[0] * 256 + (uint8_t)io[1]) : 1005;
+    Serial.printf("Gemini closed WS %d\n", code);
+    char why[126] = {};
+    if (n > 2) memcpy(why, io + 2, min(n - 2, 123));
+    for (char* p = why; *p; ++p) *p = tolower((unsigned char)*p);
+    if (code == 1013 || strstr(why, "quota") || strstr(why, "resource_exhausted") || strstr(why, "rate limit"))
+      return Limit;
+    if (strstr(why, "api key") || strstr(why, "api_key")) return Auth;
+    failure(code == 1008 || code == 1007 ? "KEY OR MODEL" : "SESSION CLOSED");
+    return Blocked;
+  }
+  if (op == 9) { if (!sendFrame(10, io, n)) return Blocked; return More; }
+  if (op == 10 || !n) return More;
+  if (op != 0 && op != 1 && op != 2) return BadData;
+  if (!frameLeft) frameLeft = esp_transport_ws_get_read_payload_len(ws);
+  frameLeft -= n;
+  if (frameLeft < 0 || !decoder.feed(io, n)) return BadData;
+  if (frameLeft || !esp_transport_ws_get_fin_flag(ws)) return More;
+  return decoder.finish();
+}
+
+static bool waitFor(Event expected) {
+  uint32_t start = millis(), timeout = expected == SetupOK ? 12500 : 45000;
+  while (millis() - start < timeout) {
+    if (cancelPressed()) { failure("CANCELLED"); return false; }
+    Event e = receive();
+    if (e == expected) return true;
+    switch (e) {
+      case More: continue;
+      case Auth: failure("CHECK API KEY"); break;
+      case Limit: failure("GEMINI LIMIT"); break;
+      case GoAway: failure("SESSION EXPIRED"); break;
+      case Interrupted: failure("INTERRUPTED"); break;
+      case BadData: failure("REPLY FORMAT"); break;
+      default: if (!reason) failure("GEMINI ERROR"); break;
+    }
+    return false;
+  }
+  failure("SERVER TIMEOUT");
+  return false;
+}
+
+static bool connectLive() {
+  if (connected) return true;
+  tls = esp_transport_ssl_init();
+  if (!tls) { failure("LOW MEMORY"); return false; }
+  esp_transport_ssl_crt_bundle_attach(tls, esp_crt_bundle_attach);
+  ws = esp_transport_ws_init(tls);
+  if (!ws) { failure("LOW MEMORY"); return false; }
+
+  static char wsPath[256];
+  snprintf(wsPath, sizeof(wsPath),
+           "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
+           cfgGeminiKey.c_str());
+
+  esp_transport_ws_config_t conf = {};
+  conf.ws_path = wsPath;
+  conf.propagate_control_frames = true;
+  if (esp_transport_ws_set_config(ws, &conf) != ESP_OK) { failure("WS CONFIG"); return false; }
+
+  if (esp_transport_connect(ws, "generativelanguage.googleapis.com", 443, 12000) != 0) {
+    int status = esp_transport_ws_get_upgrade_request_status(ws);
+    Serial.printf("Upgrade status %d\n", status);
+    failure(status == 429 ? "GEMINI LIMIT"
+            : status == 400 || status == 401 || status == 403 ? "CHECK API KEY"
+                                                              : "CHECK TLS / WI-FI");
+    return false;
+  }
+  connected = true;
+  opened = millis();
+
+  static char dynamicSetup[640];
+  snprintf(dynamicSetup, sizeof(dynamicSetup),
+           "{\"setup\":{\"model\":\"models/%s\","
+           "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
+           "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"%s\"}}}},"
+           "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
+           "\"systemInstruction\":{\"parts\":[{\"text\":\"You are Jarvis, a calm, witty AI desk assistant. Respond concisely in the language used. Keep answers under 30 words.\"}]}}}",
+           cfgGeminiModel.c_str(), J_VOICE);
+
+  if (!message(dynamicSetup)) { failure("SETUP SEND FAILED"); return false; }
+  return waitFor(SetupOK);
+}
+
+static float roomLevel() {
+#if WAKE_MODE == 0
+  if (trained) return wake.floor;
+#endif
+  float sample[12];
+  drainMic();
+  for (int i = 0; i < 12; i++) {
+    if (!capture(frame, 256)) return 120;
+    float v = rms(frame, 256);
+    int j = i;
+    while (j > 0 && sample[j - 1] > v) { sample[j] = sample[j - 1]; --j; }
+    sample[j] = v;
+  }
+  return sample[6];
+}
+
+static bool sendMic() {
+  SpeechEnd detector(roomLevel());
+  int16_t audio[640];
+  statusFace("READY", Face::Awake);
+  chime();
+  drainMic();
+  if (!message(startJSON)) { failure("SESSION CLOSED"); return false; }
+  show("SPEAK NOW", true);
+  uint32_t start = millis();
+  for (size_t sent = 0; sent < 16000 * QUESTION_SECONDS; sent += 640) {
+    if (cancelPressed()) { failure("CANCELLED"); return false; }
+    if (!capture(audio, 640)) { failure("MIC READ ERROR"); return false; }
+    float level = rms(audio, 640);
+    Screen::level(level);
+    size_t pre = sizeof(audioStart) - 1, out = 0;
+    memcpy(io, audioStart, pre);
+    if (mbedtls_base64_encode((uint8_t*)io + pre, sizeof(io) - pre - sizeof(audioEnd), &out,
+                              (uint8_t*)audio, sizeof audio)) {
+      failure("ENCODER ERROR"); return false;
+    }
+    memcpy(io + pre + out, audioEnd, sizeof(audioEnd) - 1);
+    if (!sendFrame(1, io, pre + out + sizeof(audioEnd) - 1)) { failure("AUDIO SEND FAILED"); return false; }
+    if (detector.update(level, 640, sent + 640)) break;
+  }
+  Serial.printf("Speech gate %.0f | mic time %lu ms\n", detector.threshold, (unsigned long)(millis() - start));
+  show("THINKING");
+  if (!message(endJSON)) { failure("TURN SEND FAILED"); return false; }
+  return true;
+}
+
+static bool question() {
+  reason = nullptr;
+  decoder.beginTurn();
+  if (!Speaker::begin()) return fail("LOW MEMORY");
+  idlePoll();
+  if (!connected) show("CONNECTING");
+  if (!connectLive()) {
+    Speaker::finish(true);
+    closeSession();
+    return fail(reason ? reason : "LIVE SETUP FAILED");
+  }
+  if (!sendMic()) {
+    closeSession();
+    return fail(reason ? reason : "MIC ERROR");
+  }
+  uint32_t end = millis();
+  bool ok = waitFor(TurnDone);
+  bool audioOK = Speaker::finish(!ok);
+  if (!ok || !audioOK) {
+    closeSession();
+    return fail(reason ? reason : "SPEAKER ERROR");
+  }
+  lastDone = millis();
+  if (!FOLLOW_UP_SECONDS) closeSession();
+  if (!decoder.heard) {
+    closeSession();
+    return fail("PLEASE REPEAT");
+  }
+  Serial.printf("First audio %lu ms after speech\n", (unsigned long)(Speaker::firstAt - end));
+  lastError = "none";
+  paused = false;
+  statusFace("READY", Face::Smile);
+  delay(680);
+  return true;
+}
+}  // namespace Cloud
