@@ -1,6 +1,8 @@
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Wire.h>
@@ -21,13 +23,20 @@
 #include <Adafruit_SSD1306.h>
 #endif
 
-#if WAKE_MODE == 0
+#ifndef EI_WAKE_READY
+#define EI_WAKE_READY 0
+#endif
+
+#if WAKE_MODE == 0 || (WAKE_MODE == 1 && !EI_WAKE_READY)
 #include "Templates.h"
 static Templates::Detector wake;
 static bool trained = false;
 static int training = -1;
 static Templates::Take take;
 static int retries = 0;
+#define ACTIVE_WAKE_TEMPLATE 1
+#else
+#define ACTIVE_WAKE_TEMPLATE 0
 #endif
 
 // ESP32 Arduino Core 3.1.1 compatible (0-arg I2S constructors)
@@ -52,6 +61,11 @@ static String ledCmdMode = "off"; // on, off, blink
 static unsigned long lastLedBlink = 0;
 static bool ledBlinkState = false;
 
+static constexpr int MAX_FETCHED_MODELS = 16;
+static String fetchedModels[MAX_FETCHED_MODELS];
+static int fetchedModelCount = 0;
+static uint32_t lastModelFetchMs = 0;
+
 bool displayOK = false;
 static bool hardware = false, meter = false;
 static int16_t frame[256];
@@ -75,6 +89,12 @@ static String jsonEscape(const String& in) {
   return out;
 }
 
+static String normalizeModelId(String m) {
+  m.trim();
+  if (m.startsWith("models/")) m.remove(0, 7);
+  return m;
+}
+
 static bool cloudConfigured() {
   return cfgWifiSsid.length() > 0 && cfgGeminiKey.length() > 0;
 }
@@ -89,24 +109,94 @@ static void loadConfig() {
     if (s.length()) cfgWifiSsid = s;
     if (pw.length()) cfgWifiPass = pw;
     if (k.length()) cfgGeminiKey = k;
-    if (m.length()) cfgGeminiModel = m;
+    if (m.length()) cfgGeminiModel = normalizeModelId(m);
     p.end();
   }
 }
 
 static void saveConfig(const String& ssid, const String& pass, const String& gkey, const String& gmodel) {
+  String cleanModel = normalizeModelId(gmodel);
+  if (cleanModel.length() == 0) cleanModel = J_MODEL;
   Preferences p;
   if (p.begin("jarvis_cfg", false)) {
     p.putString("ssid", ssid);
     p.putString("pass", pass);
     p.putString("gkey", gkey);
-    p.putString("gmodel", gmodel);
+    p.putString("gmodel", cleanModel);
     p.end();
   }
   cfgWifiSsid = ssid;
   cfgWifiPass = pass;
   cfgGeminiKey = gkey;
-  cfgGeminiModel = gmodel;
+  cfgGeminiModel = cleanModel;
+}
+
+static bool fetchAvailableModels(bool autoSelectIfNeeded = true) {
+  if (cfgGeminiKey.length() == 0 || WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClientSecure client;
+  client.setCRTBundle(esp_crt_bundle_default);
+  client.setTimeout(MODEL_FETCH_TIMEOUT_MS / 1000);
+
+  String url = String(J_MODELS_URL) + "?key=" + cfgGeminiKey;
+  HTTPClient http;
+  if (!http.begin(client, url)) return false;
+  http.setTimeout(MODEL_FETCH_TIMEOUT_MS);
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("Model fetch failed: HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  fetchedModelCount = 0;
+  int pos = 0;
+  while (fetchedModelCount < MAX_FETCHED_MODELS) {
+    int keyIdx = body.indexOf("\"name\"", pos);
+    if (keyIdx < 0) break;
+    int colon = body.indexOf(':', keyIdx);
+    if (colon < 0) break;
+    int q1 = body.indexOf('"', colon + 1);
+    if (q1 < 0) break;
+    int q2 = body.indexOf('"', q1 + 1);
+    if (q2 < 0) break;
+
+    String id = normalizeModelId(body.substring(q1 + 1, q2));
+    if (id.startsWith("gemini-") &&
+        (id.indexOf("live") >= 0 || id.indexOf("flash") >= 0 || id.indexOf("audio") >= 0)) {
+      bool dup = false;
+      for (int i = 0; i < fetchedModelCount; i++) {
+        if (fetchedModels[i] == id) { dup = true; break; }
+      }
+      if (!dup) fetchedModels[fetchedModelCount++] = id;
+    }
+    pos = q2 + 1;
+  }
+  lastModelFetchMs = millis();
+
+  if (autoSelectIfNeeded && fetchedModelCount > 0) {
+    bool currentExists = false;
+    for (int i = 0; i < fetchedModelCount; i++) {
+      if (fetchedModels[i] == cfgGeminiModel) { currentExists = true; break; }
+    }
+    if (!currentExists) {
+      int chosen = 0;
+      for (int i = 0; i < fetchedModelCount; i++) {
+        if (fetchedModels[i].indexOf("live") >= 0 || fetchedModels[i].indexOf("native-audio") >= 0) {
+          chosen = i;
+          break;
+        }
+      }
+      cfgGeminiModel = fetchedModels[chosen];
+      saveConfig(cfgWifiSsid, cfgWifiPass, cfgGeminiKey, cfgGeminiModel);
+      Serial.println("Auto-selected Gemini model: " + cfgGeminiModel);
+    }
+  }
+  return fetchedModelCount > 0;
 }
 
 static void updateCmdLed() {
@@ -203,23 +293,50 @@ static void echoTest() {
 
 static void setupPortalRoutes() {
   portal.on("/", HTTP_GET, []() {
+    String optionsHtml;
+    for (int i = 0; i < fetchedModelCount; i++) {
+      String sel = (fetchedModels[i] == cfgGeminiModel) ? " selected" : "";
+      optionsHtml += "<option value='" + jsonEscape(fetchedModels[i]) + "'" + sel + ">" +
+                     jsonEscape(fetchedModels[i]) + "</option>";
+    }
+    if (optionsHtml.length() == 0) {
+      optionsHtml = "<option value='" + jsonEscape(cfgGeminiModel) + "' selected>" +
+                    jsonEscape(cfgGeminiModel) + "</option>";
+    }
+
     String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                  "<title>Jarvis ESP32 Setup</title></head><body style='font-family:sans-serif;max-width:440px;margin:20px auto'>"
+                  "<title>Jarvis ESP32 Setup</title></head><body style='font-family:sans-serif;max-width:460px;margin:20px auto'>"
                   "<h2>Jarvis AI Setup</h2>"
                   "<form method='POST' action='/save'>"
                   "<label>Wi-Fi SSID</label><br><input name='ssid' style='width:100%' value='" + jsonEscape(cfgWifiSsid) + "' required><br><br>"
                   "<label>Wi-Fi Password</label><br><input name='pass' type='password' style='width:100%' value='" + jsonEscape(cfgWifiPass) + "'><br><br>"
                   "<label>Gemini API Key</label><br><input name='gkey' style='width:100%' value='" + jsonEscape(cfgGeminiKey) + "' required><br><br>"
-                  "<label>Gemini Model</label><br><input name='gmodel' style='width:100%' value='" + jsonEscape(cfgGeminiModel) + "' required><br><br>"
+                  "<label>Active Gemini Model</label><br><select name='gmodel_select' style='width:100%' onchange='document.getElementById(\"gm\").value=this.value'>" +
+                  optionsHtml + "</select><br><br>"
+                  "<input id='gm' name='gmodel' style='width:100%' value='" + jsonEscape(cfgGeminiModel) + "' required><br><br>"
                   "<button type='submit' style='padding:10px 18px'>Save & Reboot</button></form>"
                   "<hr><h3>Controls</h3>"
                   "<p>GPIO 18 LED: <a href='/led?state=on'>ON</a> | <a href='/led?state=off'>OFF</a> | <a href='/led?state=blink'>BLINK</a></p>"
                   "<p>Display Mood: <a href='/face?mood=rest'>REST</a> | <a href='/face?mood=listen'>LISTEN</a> | "
                   "<a href='/face?mood=think'>THINK</a> | <a href='/face?mood=talk'>TALK</a> | "
                   "<a href='/face?mood=smile'>SMILE</a> | <a href='/face?mood=sleep'>SLEEP</a> | <a href='/face?mood=demo'>DEMO</a></p>"
-                  "<p>Action: <a href='/ask'>Talk Now</a> | <a href='/status'>Status JSON</a></p>"
+                  "<p>Action: <a href='/models'>Auto-Fetch Models</a> | <a href='/ask'>Talk Now</a> | <a href='/status'>Status JSON</a></p>"
                   "</body></html>";
     portal.send(200, "text/html", html);
+  });
+
+  portal.on("/models", HTTP_GET, []() {
+    bool ok = fetchAvailableModels(true);
+    String list = "[";
+    for (int i = 0; i < fetchedModelCount; i++) {
+      if (i) list += ",";
+      list += "\"" + jsonEscape(fetchedModels[i]) + "\"";
+    }
+    list += "]";
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"activeModel\":\"" + jsonEscape(cfgGeminiModel) +
+                  "\",\"models\":" + list + "}";
+    portal.send(200, "application/json", json);
   });
 
   portal.on("/save", HTTP_POST, []() {
@@ -227,8 +344,8 @@ static void setupPortalRoutes() {
     String pw = portal.arg("pass");
     String k = portal.arg("gkey");
     String m = portal.arg("gmodel");
+    if (m.length() == 0) m = portal.arg("gmodel_select");
     s.trim(); k.trim(); m.trim();
-    if (m.length() == 0) m = J_MODEL;
     saveConfig(s, pw, k, m);
     portal.send(200, "text/html", "<h3>Saved! Rebooting ESP32...</h3>");
     delay(600);
@@ -267,7 +384,8 @@ static void setupPortalRoutes() {
     String json = "{\"wifi\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
                   ",\"ip\":\"" + jsonEscape(ip) +
                   "\",\"model\":\"" + jsonEscape(cfgGeminiModel) +
-                  "\",\"led18\":\"" + jsonEscape(ledCmdMode) +
+                  "\",\"fetchedCount\":" + String(fetchedModelCount) +
+                  ",\"led18\":\"" + jsonEscape(ledCmdMode) +
                   "\",\"display\":" + String(displayOK ? "true" : "false") +
                   ",\"connected\":" + String(Cloud::connected ? "true" : "false") +
                   ",\"paused\":" + String(Cloud::paused ? "true" : "false") +
@@ -302,7 +420,7 @@ static void startHotspotPortal() {
   chime();
 }
 
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
 static bool measureRoom() {
   show("QUIET 1 SEC");
   drainMic();
@@ -319,7 +437,7 @@ static bool measureRoom() {
 static void idle() {
   digitalWrite(LED_PIN, LOW);
   drainMic();
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   wake.reset();
   if (training >= 0) {
     show(training == 0 ? "1/3 SAY JARVIS" : training == 1 ? "2/3 SAY JARVIS" : "3/3 SAY JARVIS", true);
@@ -327,7 +445,7 @@ static void idle() {
     return;
   }
   show(Cloud::paused ? "PAUSED" : (trained ? "SAY JARVIS" : "READY"));
-#elif WAKE_MODE == 1
+#elif WAKE_MODE == 1 && EI_WAKE_READY
   if (!JarvisWake::begin()) show("CHECK MODEL");
   else show(Cloud::paused ? "PAUSED" : "SAY JARVIS");
 #else
@@ -388,7 +506,7 @@ static void startJarvis() {
              amp.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
   if (!hardware) { show("I2S SETUP ERROR"); return; }
 
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   Templates::init();
   Preferences pref;
   if (pref.begin("jarvis", true)) {
@@ -407,6 +525,9 @@ static void startJarvis() {
     if (WiFi.status() == WL_CONNECTED) {
       WiFi.setSleep(false);
       configTime(0, 0, "pool.ntp.org", "time.google.com");
+#if J_MODEL_AUTO_FETCH
+      fetchAvailableModels(true);
+#endif
       setupPortalRoutes();
       Serial.println("Connected! Portal IP: " + WiFi.localIP().toString());
     } else {
@@ -417,7 +538,7 @@ static void startJarvis() {
   }
 
   Serial.println("g talk | p sleep | d eye demo | s tone | m mic meter | e echo | t train | x erase | i info | c close session");
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   if (trained && !hotspotActive) measureRoom();
 #endif
   if (!hotspotActive) idle();
@@ -451,7 +572,7 @@ static void runJarvis() {
   if (cmd == 'e') { echoTest(); idle(); return; }
   if (cmd == 'g') { ask(true); return; }
 
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   if (cmd == 'x' || cmd == 't') {
     if (cmd == 'x') {
       Preferences p;
@@ -472,7 +593,7 @@ static void runJarvis() {
   float level = rms(frame, 256);
   if (meter && millis() - lastLog > 250) { Serial.printf("RMS %.1f\n", level); lastLog = millis(); }
 
-#if WAKE_MODE == 0
+#if ACTIVE_WAKE_TEMPLATE
   if ((!trained || Cloud::paused) && training < 0) return;
   if (training >= 0) {
     Screen::level(level);
@@ -509,11 +630,10 @@ static void runJarvis() {
   float score = wake.score();
   wake.reset();
   if (score <= MATCH_LIMIT) ask();
-#elif WAKE_MODE == 1
+#elif WAKE_MODE == 1 && EI_WAKE_READY
   if (Cloud::paused) return;
   auto status = JarvisWake::feed(frame, 256);
   if (status == JarvisWake::Detected) ask();
   if (status == JarvisWake::Error) { show("MODEL ERROR"); delay(1200); idle(); }
 #endif
 }
-
