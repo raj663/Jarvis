@@ -1,4 +1,7 @@
 #pragma once
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
 #include <esp_transport_ssl.h>
 #include <esp_transport_ws.h>
 #include "LiveDecoder.h"
@@ -14,20 +17,24 @@ static uint32_t lastDone = 0, lastPoll = 0, pausedAt = 0, opened = 0;
 static int frameLeft = 0;
 static const char* reason = nullptr;
 static const char* lastError = "none";
+static char lastCloseReason[128] = "";
 
 static const char* failure(const char* label) {
   reason = label;
   return label;
 }
+
 static bool sendFrame(int op, char* data, int n) {
   return ws && esp_transport_ws_send_raw(ws, ws_transport_opcodes_t(0x80 | op), data, n, 4000) == n;
 }
+
 static bool message(const char* s) {
   size_t n = strlen(s);
   if (n >= sizeof(io)) return false;
   memcpy(io, s, n);
   return sendFrame(1, io, n);
 }
+
 static void closeSession() {
   if (ws) {
     if (connected) {
@@ -46,6 +53,7 @@ static void closeSession() {
   frameLeft = 0;
   lastDone = 0;
 }
+
 static bool cancelPressed() { return false; }
 
 static void idlePoll() {
@@ -77,7 +85,7 @@ static bool fail(const char* why) {
   if (!strcmp(why, "GEMINI LIMIT") || !strcmp(why, "CHECK API KEY") || !strcmp(why, "KEY OR MODEL")) {
     paused = true;
     pausedAt = millis();
-    Serial.println("Auto wake paused. Check key, model and quota.");
+    Serial.printf("Auto wake paused (%s). Check key, model and quota.\n", why);
   }
   show(why);
   return false;
@@ -92,14 +100,26 @@ static Event receive() {
   int op = esp_transport_ws_get_read_opcode(ws);
   if (op == 8) {
     int code = n >= 2 ? ((uint8_t)io[0] * 256 + (uint8_t)io[1]) : 1005;
-    Serial.printf("Gemini closed WS %d\n", code);
-    char why[126] = {};
-    if (n > 2) memcpy(why, io + 2, min(n - 2, 123));
-    for (char* p = why; *p; ++p) *p = tolower((unsigned char)*p);
-    if (code == 1013 || strstr(why, "quota") || strstr(why, "resource_exhausted") || strstr(why, "rate limit"))
+    char rawWhy[126] = {};
+    char lowWhy[126] = {};
+    if (n > 2) {
+      int len = min(n - 2, 123);
+      memcpy(rawWhy, io + 2, len);
+      rawWhy[len] = 0;
+      for (int i = 0; i < len; ++i) lowWhy[i] = (char)tolower((unsigned char)rawWhy[i]);
+    }
+    snprintf(lastCloseReason, sizeof(lastCloseReason), "%d:%s", code, rawWhy);
+    Serial.printf("Gemini closed WS %d | %s\n", code, rawWhy);
+
+    if (code == 1013 || strstr(lowWhy, "quota") || strstr(lowWhy, "resource_exhausted") || strstr(lowWhy, "rate limit")) {
+      failure("GEMINI LIMIT");
       return Limit;
-    if (strstr(why, "api key") || strstr(why, "api_key")) return Auth;
-    failure(code == 1008 || code == 1007 ? "KEY OR MODEL" : "SESSION CLOSED");
+    }
+    if (strstr(lowWhy, "api key") || strstr(lowWhy, "api_key") || strstr(lowWhy, "permission_denied") || strstr(lowWhy, "unauthenticated")) {
+      failure("CHECK API KEY");
+      return Auth;
+    }
+    failure((code == 1008 || code == 1007) ? "KEY OR MODEL" : "SESSION CLOSED");
     return Blocked;
   }
   if (op == 9) { if (!sendFrame(10, io, n)) return Blocked; return More; }
@@ -120,28 +140,31 @@ static bool waitFor(Event expected) {
     if (e == expected) return true;
     switch (e) {
       case More: continue;
-      case Auth: failure("CHECK API KEY"); break;
-      case Limit: failure("GEMINI LIMIT"); break;
-      case GoAway: failure("SESSION EXPIRED"); break;
-      case Interrupted: failure("INTERRUPTED"); break;
-      case BadData: failure("REPLY FORMAT"); break;
-      default: if (!reason) failure("GEMINI ERROR"); break;
+      case Auth: return fail("CHECK API KEY");
+      case Limit: return fail("GEMINI LIMIT");
+      case GoAway: return fail("SESSION EXPIRED");
+      case Interrupted: return fail("INTERRUPTED");
+      case BadData: return fail("REPLY FORMAT");
+      default: return fail(reason ? reason : "GEMINI ERROR");
     }
-    return false;
   }
-  failure("SERVER TIMEOUT");
-  return false;
+  return fail("SERVER TIMEOUT");
 }
 
 static bool connectLive() {
   if (connected) return true;
+  closeSession();
+  frameLeft = 0;
+  decoder.beginTurn();
+  lastCloseReason[0] = 0;
+
   tls = esp_transport_ssl_init();
   if (!tls) { failure("LOW MEMORY"); return false; }
   esp_transport_ssl_crt_bundle_attach(tls, esp_crt_bundle_attach);
   ws = esp_transport_ws_init(tls);
-  if (!ws) { failure("LOW MEMORY"); return false; }
+  if (!ws) { closeSession(); failure("LOW MEMORY"); return false; }
 
-  static char wsPath[256];
+  static char wsPath[512];
   snprintf(wsPath, sizeof(wsPath),
            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s",
            cfgGeminiKey.c_str());
@@ -149,11 +172,16 @@ static bool connectLive() {
   esp_transport_ws_config_t conf = {};
   conf.ws_path = wsPath;
   conf.propagate_control_frames = true;
-  if (esp_transport_ws_set_config(ws, &conf) != ESP_OK) { failure("WS CONFIG"); return false; }
+  if (esp_transport_ws_set_config(ws, &conf) != ESP_OK) {
+    closeSession();
+    failure("WS CONFIG");
+    return false;
+  }
 
   if (esp_transport_connect(ws, "generativelanguage.googleapis.com", 443, 12000) != 0) {
     int status = esp_transport_ws_get_upgrade_request_status(ws);
     Serial.printf("Upgrade status %d\n", status);
+    closeSession();
     failure(status == 429 ? "GEMINI LIMIT"
             : status == 400 || status == 401 || status == 403 ? "CHECK API KEY"
                                                               : "CHECK TLS / WI-FI");
@@ -162,17 +190,30 @@ static bool connectLive() {
   connected = true;
   opened = millis();
 
-  static char dynamicSetup[640];
+  String modelId = cfgGeminiModel;
+  modelId.trim();
+  if (modelId.startsWith("models/")) modelId.remove(0, 7);
+  if (modelId.length() == 0) modelId = J_MODEL;
+
+  static char dynamicSetup[1024];
   snprintf(dynamicSetup, sizeof(dynamicSetup),
            "{\"setup\":{\"model\":\"models/%s\","
            "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
            "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"%s\"}}}},"
            "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
            "\"systemInstruction\":{\"parts\":[{\"text\":\"You are Jarvis, a calm, witty AI desk assistant. Respond concisely in the language used. Keep answers under 30 words.\"}]}}}",
-           cfgGeminiModel.c_str(), J_VOICE);
+           modelId.c_str(), J_VOICE);
 
-  if (!message(dynamicSetup)) { failure("SETUP SEND FAILED"); return false; }
-  return waitFor(SetupOK);
+  if (!message(dynamicSetup)) {
+    closeSession();
+    failure("SETUP SEND FAILED");
+    return false;
+  }
+  if (!waitFor(SetupOK)) {
+    closeSession();
+    return false;
+  }
+  return true;
 }
 
 static float roomLevel() {
@@ -229,19 +270,18 @@ static bool question() {
   if (!connected) show("CONNECTING");
   if (!connectLive()) {
     Speaker::finish(true);
-    closeSession();
-    return fail(reason ? reason : "LIVE SETUP FAILED");
+    return fail(reason ? reason : lastError);
   }
   if (!sendMic()) {
     closeSession();
-    return fail(reason ? reason : "MIC ERROR");
+    return fail(reason ? reason : lastError);
   }
   uint32_t end = millis();
   bool ok = waitFor(TurnDone);
   bool audioOK = Speaker::finish(!ok);
   if (!ok || !audioOK) {
     closeSession();
-    return fail(reason ? reason : "SPEAKER ERROR");
+    return fail(reason ? reason : lastError);
   }
   lastDone = millis();
   if (!FOLLOW_UP_SECONDS) closeSession();
@@ -251,6 +291,7 @@ static bool question() {
   }
   Serial.printf("First audio %lu ms after speech\n", (unsigned long)(Speaker::firstAt - end));
   lastError = "none";
+  lastCloseReason[0] = 0;
   paused = false;
   statusFace("READY", Face::Smile);
   delay(680);
