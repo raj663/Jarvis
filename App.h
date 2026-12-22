@@ -135,7 +135,13 @@ static bool fetchAvailableModels(bool autoSelectIfNeeded = true) {
   if (cfgGeminiKey.length() == 0 || WiFi.status() != WL_CONNECTED) return false;
 
   WiFiClientSecure client;
-  client.setCACertBundle(esp_crt_bundle_attach);
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+  extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+  extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
+  client.setCACertBundle(x509_crt_bundle_start, size_t(x509_crt_bundle_end - x509_crt_bundle_start));
+#else
+  client.setInsecure();
+#endif
   client.setTimeout(MODEL_FETCH_TIMEOUT_MS / 1000);
 
   String url = String(J_MODELS_URL) + "?key=" + cfgGeminiKey;
@@ -637,3 +643,4 @@ static void runJarvis() {
   if (status == JarvisWake::Error) { show("MODEL ERROR"); delay(1200); idle(); }
 #endif
 }
+
