@@ -9,7 +9,15 @@ struct SpeechEnd {
   float threshold;
   size_t voiced = 0, quiet = 0, run = 0;
   bool heard = false;
-  explicit SpeechEnd(float room) : threshold(fmaxf(room + 12, room * 1.85f)) {}
+
+  explicit SpeechEnd(float room) : threshold(fmaxf(room + 12.0f, room * 1.85f)) {}
+
+  void reset(float room) {
+    threshold = fmaxf(room + 12.0f, room * 1.85f);
+    voiced = quiet = run = 0;
+    heard = false;
+  }
+
   bool update(float level, size_t n, size_t elapsed) {
     if (level > threshold) {
       run += n;
@@ -22,7 +30,7 @@ struct SpeechEnd {
       quiet += n;
     }
     if (voiced >= 2048) heard = true;
-    return heard && elapsed >= 14400 && quiet >= 16 * END_PAUSE_MS && run == 0;
+    return heard && elapsed >= 14400 && quiet >= 16u * END_PAUSE_MS && run == 0;
   }
 };
 
@@ -36,8 +44,9 @@ enum Event { More, SetupOK, TurnDone, Blocked, Interrupted, Limit, Auth, GoAway,
 
 struct Decoder {
   using Sink = bool (*)(const int16_t*, size_t);
-  Sink sink;
+  Sink sink = nullptr;
   explicit Decoder(Sink output) : sink(output) {}
+
   char meta[4096];
   int16_t pcm[480];
   unsigned used = 0, count = 0, fieldLength = 0, bits = 0, acc = 0;
@@ -46,15 +55,23 @@ struct Decoder {
   bool heard = false;
 
   void beginTurn() {
-    used = 0; count = 0; low = -1;
+    used = 0;
+    count = 0;
+    fieldLength = 0;
+    bits = 0;
+    acc = 0;
+    low = -1;
     quoted = esc = decoding = pad = heard = false;
   }
+
   bool flush() {
     if (!count) return true;
-    if (!sink(pcm, count)) return false;
+    if (!sink) return false;
+    bool ok = sink(pcm, count);
     count = 0;
-    return true;
+    return ok;
   }
+
   bool dataKey() const {
     int j = int(used) - 1;
     while (j >= 0 && meta[j] <= ' ') j--;
@@ -62,28 +79,41 @@ struct Decoder {
     while (j >= 0 && meta[j] <= ' ') j--;
     return j >= 5 && !memcmp(meta + j - 5, "\"data\"", 6);
   }
+
   bool decode(char ch) {
-    if (ch == '=') { pad = true; return true; }
-    int v = ch >= 'A' && ch <= 'Z' ? ch - 'A'
-            : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26
-            : ch >= '0' && ch <= '9' ? ch - '0' + 52
-            : ch == '+' ? 62 : ch == '/' ? 63 : -1;
+    if (ch == '=') {
+      pad = true;
+      return true;
+    }
+    if (ch == '\r' || ch == '\n' || ch == ' ') return true;
+    int v = (ch >= 'A' && ch <= 'Z') ? (ch - 'A')
+          : (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 26)
+          : (ch >= '0' && ch <= '9') ? (ch - '0' + 52)
+          : (ch == '+' || ch == '-') ? 62
+          : (ch == '/' || ch == '_') ? 63
+          : -1;
     if (v < 0 || pad) return false;
+
     ++fieldLength;
     acc = (acc << 6) | unsigned(v);
     bits += 6;
     if (bits < 8) return true;
+
     bits -= 8;
     int b = (acc >> bits) & 255;
-    if (low < 0) low = b;
-    else {
+    if (low < 0) {
+      low = b;
+    } else {
       pcm[count++] = int16_t(low | (b << 8));
       low = -1;
       heard = true;
+      if (count >= 480 && !flush()) return false;
     }
-    return count < 480 || flush();
+    return true;
   }
+
   bool feed(const char* p, size_t n) {
+    if (!p && n) return false;
     for (size_t i = 0; i < n; i++) {
       char ch = p[i];
       if (decoding) {
@@ -91,26 +121,40 @@ struct Decoder {
           esc = false;
           if (ch == 'n' || ch == 'r') continue;
           if (ch != '/') return false;
-        } else if (ch == '\\') { esc = true; continue; }
+        } else if (ch == '\\') {
+          esc = true;
+          continue;
+        }
         if (ch != '"') {
           if (!decode(ch)) return false;
           continue;
         }
         if (fieldLength % 4 == 1) return false;
-        decoding = false; quoted = false;
+        decoding = false;
+        quoted = false;
       } else if (quoted) {
         if (esc) esc = false;
         else if (ch == '\\') esc = true;
         else if (ch == '"') quoted = false;
       } else if (ch == '"') {
         quoted = true;
-        if (dataKey()) { decoding = true; bits = acc = fieldLength = 0; pad = false; }
+        if (dataKey()) {
+          decoding = true;
+          bits = acc = fieldLength = 0;
+          pad = false;
+        }
       }
-      if (used >= sizeof(meta) - 1) return false;
+
+      // Keep JSON metadata intact without overflowing during huge audio chunks
+      if (used >= sizeof(meta) - 1) {
+        if (!decoding) return false;
+        continue;
+      }
       meta[used++] = ch;
     }
     return true;
   }
+
   Event finish() {
     if (quoted || decoding || used == 0) return BadData;
     JsonDocument doc;
@@ -118,18 +162,26 @@ struct Decoder {
     auto error = deserializeJson(doc, meta, used);
     used = 0;
     if (error) return BadData;
+
     if (doc["setupComplete"].is<JsonObject>()) return SetupOK;
     if (doc["goAway"].is<JsonObject>()) return GoAway;
     if (doc["error"].is<JsonObject>()) {
       int code = doc["error"]["code"] | 0;
-      return code == 429 ? Limit : code == 401 || code == 403 ? Auth : Blocked;
+      return code == 429 ? Limit : (code == 401 || code == 403) ? Auth : Blocked;
     }
+
     JsonVariantConst content = doc["serverContent"];
     if (content.isNull()) return More;
-    if (content["interrupted"] | false) return Interrupted;
+    if (content["interrupted"] | false) {
+      low = -1;
+      count = 0;
+      return Interrupted;
+    }
+
     const char* status = content["interactionStatus"] | "";
     if ((content["turnComplete"] | false) && strcmp(status, "IN_PROGRESS") != 0) {
-      if (low >= 0 || !flush()) return BadData;
+      low = -1;
+      if (!flush()) return BadData;
       return TurnDone;
     }
     return More;
