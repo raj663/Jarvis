@@ -135,7 +135,7 @@ static bool fetchAvailableModels(bool autoSelectIfNeeded = true) {
   if (cfgGeminiKey.length() == 0 || WiFi.status() != WL_CONNECTED) return false;
 
   WiFiClientSecure client;
-  client.setCRTBundle(esp_crt_bundle_default);
+  client.setCACertBundle(esp_crt_bundle_attach);
   client.setTimeout(MODEL_FETCH_TIMEOUT_MS / 1000);
 
   String url = String(J_MODELS_URL) + "?key=" + cfgGeminiKey;
@@ -396,7 +396,7 @@ static void setupPortalRoutes() {
 
   portal.on("/ask", HTTP_GET, []() {
     portal.send(200, "application/json", "{\"status\":\"triggered\"}");
-    Cloud::question();
+    Cloud::question(true);
   });
 
   portal.onNotFound([]() {
@@ -458,7 +458,7 @@ static void ask(bool manual = false) {
   if (!cloudConfigured()) { show("AP 192.168.4.1"); chime(); echoTest(); idle(); return; }
   if (WiFi.status() != WL_CONNECTED) { WiFi.reconnect(); show("CHECK WI-FI"); delay(1300); idle(); return; }
   if (time(nullptr) < 1700000000) { show("WAIT FOR CLOCK"); delay(1800); idle(); return; }
-  bool ok = Cloud::question();
+  bool ok = Cloud::question(manual);
   if (!ok) delay(2300);
   idle();
 }
