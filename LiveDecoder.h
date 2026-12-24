@@ -53,6 +53,7 @@ struct Decoder {
   int low = -1;
   bool quoted = false, esc = false, decoding = false, pad = false;
   bool heard = false;
+  bool metaOverflowed = false;
 
   void beginTurn() {
     used = 0;
@@ -61,7 +62,7 @@ struct Decoder {
     bits = 0;
     acc = 0;
     low = -1;
-    quoted = esc = decoding = pad = heard = false;
+    quoted = esc = decoding = pad = heard = metaOverflowed = false;
   }
 
   bool flush() {
@@ -119,8 +120,8 @@ struct Decoder {
       if (decoding) {
         if (esc) {
           esc = false;
-          if (ch == 'n' || ch == 'r') continue;
-          if (ch != '/') return false;
+          if (ch == 'n' || ch == 'r' || ch == 't') continue;
+          if (ch != '/' && ch != '\\' && ch != '"') return false;
         } else if (ch == '\\') {
           esc = true;
           continue;
@@ -132,6 +133,7 @@ struct Decoder {
         if (fieldLength % 4 == 1) return false;
         decoding = false;
         quoted = false;
+        pad = false;
       } else if (quoted) {
         if (esc) esc = false;
         else if (ch == '\\') esc = true;
@@ -145,9 +147,11 @@ struct Decoder {
         }
       }
 
-      // Keep JSON metadata intact without overflowing during huge audio chunks
       if (used >= sizeof(meta) - 1) {
-        if (!decoding) return false;
+        if (!decoding) {
+          metaOverflowed = true;
+          return false;
+        }
         continue;
       }
       meta[used++] = ch;
@@ -156,7 +160,17 @@ struct Decoder {
   }
 
   Event finish() {
-    if (quoted || decoding || used == 0) return BadData;
+    bool overflow = metaOverflowed;
+    metaOverflowed = false;
+    if (quoted || decoding || used == 0) {
+      used = 0;
+      return BadData;
+    }
+    if (overflow) {
+      used = 0;
+      return More;
+    }
+
     JsonDocument doc;
     meta[used] = 0;
     auto error = deserializeJson(doc, meta, used);
