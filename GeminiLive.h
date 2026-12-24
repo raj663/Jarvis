@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <esp_transport_ssl.h>
 #include <esp_transport_ws.h>
 #include "LiveDecoder.h"
@@ -30,10 +31,11 @@ static bool sendFrame(int op, char* data, int n) {
 }
 
 static bool message(const char* s) {
+  if (!s) return false;
   size_t n = strlen(s);
   if (n == 0 || n >= sizeof(io)) return false;
   memcpy(io, s, n);
-  return sendFrame(1, io, n);
+  return sendFrame(1, io, (int)n);
 }
 
 static void closeSession() {
@@ -45,8 +47,9 @@ static void closeSession() {
     esp_transport_close(ws);
     esp_transport_destroy(ws);
     ws = nullptr;
-  }
-  if (tls) {
+    tls = nullptr; // esp_transport_ws_init owns/destroys underlying transport on destroy
+  } else if (tls) {
+    esp_transport_close(tls);
     esp_transport_destroy(tls);
     tls = nullptr;
   }
@@ -59,20 +62,20 @@ static bool cancelPressed() { return false; }
 
 static void idlePoll() {
   if (!connected) return;
-  if (!FOLLOW_UP_SECONDS || millis() - lastDone >= FOLLOW_UP_SECONDS * 1000 ||
-      millis() - opened > 360000 || WiFi.status() != WL_CONNECTED) {
+  if (!FOLLOW_UP_SECONDS || millis() - lastDone >= FOLLOW_UP_SECONDS * 1000u ||
+      millis() - opened > 360000u || WiFi.status() != WL_CONNECTED) {
     closeSession();
     return;
   }
   if (millis() - lastPoll < 250) return;
   lastPoll = millis();
-  if (esp_transport_poll_read(ws, 0) != 0) closeSession();
+  if (esp_transport_poll_read(ws, 0) < 0) closeSession();
 }
 
 static bool allowed(bool manual) {
   if (!paused) return true;
   if (!manual) return false;
-  if (!strcmp(lastError, "GEMINI LIMIT") && millis() - pausedAt < 60000) {
+  if (!strcmp(lastError, "GEMINI LIMIT") && millis() - pausedAt < 60000u) {
     show("WAIT 60 SECONDS");
     delay(1100);
     return false;
@@ -82,13 +85,13 @@ static bool allowed(bool manual) {
 }
 
 static bool fail(const char* why) {
-  lastError = why;
-  if (!strcmp(why, "GEMINI LIMIT") || !strcmp(why, "CHECK API KEY")) {
+  lastError = why ? why : "GEMINI ERROR";
+  if (!strcmp(lastError, "GEMINI LIMIT") || !strcmp(lastError, "CHECK API KEY")) {
     paused = true;
     pausedAt = millis();
-    Serial.printf("Auto wake paused (%s). Check key and quota.\n", why);
+    Serial.printf("Auto wake paused (%s). Check key and quota.\n", lastError);
   }
-  show(why);
+  show(lastError);
   return false;
 }
 
@@ -96,7 +99,7 @@ static Event receive() {
   int ready = esp_transport_poll_read(ws, 120);
   if (ready < 0) { failure("CONNECTION LOST"); return Blocked; }
   if (!ready) return More;
-  int n = esp_transport_read(ws, io, sizeof io, 2500);
+  int n = esp_transport_read(ws, io, sizeof(io), 2500);
   if (n < 0) { failure("CONNECTION LOST"); return Blocked; }
   int op = esp_transport_ws_get_read_opcode(ws);
   if (op == 8) {
@@ -112,6 +115,7 @@ static Event receive() {
     }
     snprintf(lastCloseReason, sizeof(lastCloseReason), "%d:%s", code, rawWhy);
     Serial.printf("Gemini closed WS %d | %s\n", code, rawWhy);
+    closeSession();
 
     if (code == 1013 || strstr(lowWhy, "quota") || strstr(lowWhy, "resource_exhausted") || strstr(lowWhy, "rate limit")) {
       failure("GEMINI LIMIT");
@@ -129,13 +133,13 @@ static Event receive() {
   if (op != 0 && op != 1 && op != 2) return BadData;
   if (!frameLeft) frameLeft = esp_transport_ws_get_read_payload_len(ws);
   frameLeft -= n;
-  if (frameLeft < 0 || !decoder.feed(io, n)) return BadData;
+  if (frameLeft < 0 || !decoder.feed(io, (size_t)n)) return BadData;
   if (frameLeft || !esp_transport_ws_get_fin_flag(ws)) return More;
   return decoder.finish();
 }
 
 static bool waitFor(Event expected) {
-  uint32_t start = millis(), timeout = expected == SetupOK ? 12500 : 45000;
+  uint32_t start = millis(), timeout = expected == SetupOK ? 12500u : 45000u;
   while (millis() - start < timeout) {
     if (cancelPressed()) { failure("CANCELLED"); return false; }
     Event e = receive();
@@ -187,7 +191,7 @@ static bool connectLiveWithModel(const String& rawModel) {
 
   if (esp_transport_connect(ws, "generativelanguage.googleapis.com", 443, 12000) != 0) {
     int status = esp_transport_ws_get_upgrade_request_status(ws);
-    Serial.printf("Upgrade status %d\n", status);
+    Serial.printf("Upgrade status %d | errno %d\n", status, errno);
     closeSession();
     failure(status == 429 ? "GEMINI LIMIT"
             : status == 400 || status == 401 || status == 403 ? "CHECK API KEY"
@@ -232,7 +236,6 @@ static bool connectLive() {
   if (connected) return true;
   if (connectLiveWithModel(cfgGeminiModel)) return true;
 
-  // One automatic fallback across fetched models if the selected model is rejected
   if (lastCloseCode == 1008 || lastCloseCode == 1007 || !strcmp(lastError, "KEY OR MODEL")) {
     for (int i = 0; i < fetchedModelCount; i++) {
       if (fetchedModels[i] == cfgGeminiModel) continue;
@@ -273,19 +276,20 @@ static bool sendMic() {
   if (!message(startJSON)) { failure("SESSION CLOSED"); return false; }
   show("SPEAK NOW", true);
   uint32_t start = millis();
-  for (size_t sent = 0; sent < 16000 * QUESTION_SECONDS; sent += 640) {
+  for (size_t sent = 0; sent < 16000u * QUESTION_SECONDS; sent += 640) {
     if (cancelPressed()) { failure("CANCELLED"); return false; }
     if (!capture(audio, 640)) { failure("MIC READ ERROR"); return false; }
     float level = rms(audio, 640);
     Screen::level(level);
     size_t pre = sizeof(audioStart) - 1, out = 0;
+    size_t suf = sizeof(audioEnd) - 1;
     memcpy(io, audioStart, pre);
-    if (mbedtls_base64_encode((uint8_t*)io + pre, sizeof(io) - pre - sizeof(audioEnd), &out,
-                              (uint8_t*)audio, sizeof audio)) {
+    if (mbedtls_base64_encode((uint8_t*)io + pre, sizeof(io) - pre - suf - 1, &out,
+                              (uint8_t*)audio, sizeof(audio)) != 0) {
       failure("ENCODER ERROR"); return false;
     }
-    memcpy(io + pre + out, audioEnd, sizeof(audioEnd) - 1);
-    if (!sendFrame(1, io, pre + out + sizeof(audioEnd) - 1)) { failure("AUDIO SEND FAILED"); return false; }
+    memcpy(io + pre + out, audioEnd, suf);
+    if (!sendFrame(1, io, (int)(pre + out + suf))) { failure("AUDIO SEND FAILED"); return false; }
     if (detector.update(level, 640, sent + 640)) break;
   }
   Serial.printf("Speech gate %.0f | mic time %lu ms\n", detector.threshold, (unsigned long)(millis() - start));
