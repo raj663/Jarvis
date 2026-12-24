@@ -66,7 +66,7 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: esp32-3.1.1-u8g2-v4-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
+          key: esp32-3.1.1-u8g2-v4-${{ hashFiles('**/Build-factory-bin.yml', '**/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
 
       - name: Install ESP32 core & libraries
         run: |
@@ -104,20 +104,22 @@ jobs:
           test -n "$INO_SRC" || { echo "No .ino file found in repo"; exit 1; }
 
           SRC_DIR="$(dirname "$INO_SRC")"
-          INO_NAME="$(basename "$INO_SRC")"
           SKETCH_NAME="JarvisGemini"
           SKETCH_DIR="build/sketch_stage/${SKETCH_NAME}"
           mkdir -p "$SKETCH_DIR"
 
           shopt -s nullglob
-          src_files=( "$SRC_DIR"/*.ino "$SRC_DIR"/*.h )
+          src_headers=( "$SRC_DIR"/*.h )
           root_headers=( ./*.h )
-          if (( ${#src_files[@]} > 0 )); then cp "${src_files[@]}" "$SKETCH_DIR/"; fi
-          if (( ${#root_headers[@]} > 0 )); then cp "${root_headers[@]}" "$SKETCH_DIR/"; fi
-          if [[ -f "${SKETCH_DIR}/${INO_NAME}" && "${INO_NAME}" != "JarvisGemini.ino" ]]; then
-            mv "${SKETCH_DIR}/${INO_NAME}" "${SKETCH_DIR}/JarvisGemini.ino"
-            INO_NAME="JarvisGemini.ino"
-          fi
+          if (( ${#src_headers[@]} > 0 )); then cp -f "${src_headers[@]}" "$SKETCH_DIR/"; fi
+          if (( ${#root_headers[@]} > 0 )); then cp -f "${root_headers[@]}" "$SKETCH_DIR/"; fi
+          cp -f "$INO_SRC" "${SKETCH_DIR}/JarvisGemini.ino"
+
+          # Normalize legacy filenames if staged
+          [[ -f "${SKETCH_DIR}/Setting.h" && ! -f "${SKETCH_DIR}/Settings.h" ]] && mv "${SKETCH_DIR}/Setting.h" "${SKETCH_DIR}/Settings.h"
+          [[ -f "${SKETCH_DIR}/Template.h" && ! -f "${SKETCH_DIR}/Templates.h" ]] && mv "${SKETCH_DIR}/Template.h" "${SKETCH_DIR}/Templates.h"
+          [[ -f "${SKETCH_DIR}/Livedecoder.h" && ! -f "${SKETCH_DIR}/LiveDecoder.h" ]] && mv "${SKETCH_DIR}/Livedecoder.h" "${SKETCH_DIR}/LiveDecoder.h"
+          [[ -f "${SKETCH_DIR}/Geminilive.h" && ! -f "${SKETCH_DIR}/GeminiLive.h" ]] && mv "${SKETCH_DIR}/Geminilive.h" "${SKETCH_DIR}/GeminiLive.h"
 
           OLED_DRV="${{ inputs.oled_driver || '1' }}"
           VOL_PCT="${{ inputs.volume_percent || '25' }}"
@@ -132,9 +134,12 @@ jobs:
             sed -i -E "s/(#define[[:space:]]+OLED_DRIVER_SH1106[[:space:]]+)[01]/\1${OLED_DRV}/g" "${SKETCH_DIR}/Settings.h"
             sed -i -E "s/(constexpr[[:space:]]+int[[:space:]]+VOLUME_PERCENT[[:space:]]*=[[:space:]]*)[0-9]+/\1${VOL_PCT}/g" "${SKETCH_DIR}/Settings.h"
             sed -i -E "s/(#define[[:space:]]+WAKE_MODE[[:space:]]+)[012]/\1${WAKE_CFG}/g" "${SKETCH_DIR}/Settings.h"
+          else
+            echo "Settings.h not found in staged sketch"
+            exit 1
           fi
 
-          echo "SKETCH_PATH=${SKETCH_DIR}/${INO_NAME}" >> "$GITHUB_ENV"
+          echo "SKETCH_PATH=${SKETCH_DIR}/JarvisGemini.ino" >> "$GITHUB_ENV"
           echo "OLED_DRV=${OLED_DRV}" >> "$GITHUB_ENV"
           echo "WAKE_CFG=${WAKE_CFG}" >> "$GITHUB_ENV"
           ls -la "$SKETCH_DIR"
@@ -156,7 +161,10 @@ jobs:
           BOOT_BIN=$(find build/out -name "*.bootloader.bin" | sort -r | head -n 1)
           PART_BIN=$(find build/out -name "*.partitions.bin" | sort -r | head -n 1)
           APP_BIN=$(find build/out -name "*.ino.bin" | sort -r | head -n 1)
-          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | sort -r | head -n 1)
+          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32/3.1.1" -name "boot_app0.bin" | head -n 1)
+          if [[ -z "$BOOT_APP0" ]]; then
+            BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | sort -r | head -n 1)
+          fi
 
           test -n "$BOOT_BIN" && test -f "$BOOT_BIN"
           test -n "$PART_BIN" && test -f "$PART_BIN"
