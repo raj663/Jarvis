@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
-#include <string.h>
 #include <math.h>
+#include <string.h>
 #include "Face.h"
 
 #ifndef OLED_DRIVER_SH1106
@@ -42,7 +42,7 @@ static void set(const char* text, Face::Mood mood) {
 
 static void level(float rms) {
   if (rms < 0.f || isnan(rms)) rms = 0.f;
-  uint8_t intensity = uint8_t(fminf(255.f, sqrtf(rms) * 2.6f));
+  uint8_t intensity = static_cast<uint8_t>(fminf(255.f, sqrtf(rms) * 2.6f));
   portENTER_CRITICAL(&lock);
   view.energy = intensity;
   portEXIT_CRITICAL(&lock);
@@ -66,7 +66,7 @@ static void drawText(int x, int y, const char* str) {
 static void presentBuffer() {
 #if OLED_DRIVER_SH1106
   uint8_t* dst = u8g2Panel.getBufferPtr();
-  size_t bufBytes = size_t(u8g2Panel.getBufferTileHeight()) * 128u;
+  size_t bufBytes = static_cast<size_t>(u8g2Panel.getBufferTileHeight()) * 128u;
   if (dst && bufBytes >= sizeof(fb)) {
     memcpy(dst, fb, sizeof(fb));
     u8g2Panel.sendBuffer();
@@ -82,7 +82,7 @@ static void presentBuffer() {
 }
 
 static void animate(void*) {
-  uint32_t fps = (FACE_FPS < 1) ? 12 : FACE_FPS;
+  uint32_t fps = (FACE_FPS < 1) ? 12u : static_cast<uint32_t>(FACE_FPS);
   TickType_t tick = xTaskGetTickCount();
   Face::Canvas renderer{fb};
 
@@ -94,13 +94,14 @@ static void animate(void*) {
 
   for (;;) {
     if (!displayOK) {
+      tick = xTaskGetTickCount();
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
 
     portENTER_CRITICAL(&lock);
     Face::State state = view;
-    if (view.energy > 0) view.energy = uint8_t((uint16_t)view.energy * 85u / 100u);
+    if (view.energy > 0) view.energy = static_cast<uint8_t>((static_cast<uint16_t>(view.energy) * 85u) / 100u);
     portEXIT_CRITICAL(&lock);
 
 #if OLED_DRIVER_SH1106
@@ -108,9 +109,9 @@ static void animate(void*) {
     memset(fb, 0, sizeof(fb));
     renderer.draw(state, millis(), drawText);
     uint8_t* dst = u8g2Panel.getBufferPtr();
-    size_t bufBytes = size_t(u8g2Panel.getBufferTileHeight()) * 128u;
+    size_t bufBytes = static_cast<size_t>(u8g2Panel.getBufferTileHeight()) * 128u;
     if (dst && bufBytes >= sizeof(fb)) {
-      uint8_t* src = renderer.pixels;
+      const uint8_t* src = renderer.pixels;
       for (size_t i = 0; i < sizeof(fb); ++i) dst[i] |= src[i];
       u8g2Panel.sendBuffer();
     }
@@ -182,6 +183,7 @@ static void demo() {
     for (int t = 0; t < shot.ms; t += 40) {
       if (shot.mood == Face::Listen || shot.mood == Face::Talk)
         Screen::level(3000.f + 2600.f * sinf(t * 0.019f));
+      portal.handleClient();
       delay(40);
     }
   }
