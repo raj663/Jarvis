@@ -3,12 +3,12 @@
 #include <WiFi.h>
 #include <ctype.h>
 #include <errno.h>
-#include <mbedtls/base64.h>
-#include <stdio.h>
-#include <string.h>
 #include <esp_crt_bundle.h>
 #include <esp_transport_ssl.h>
 #include <esp_transport_ws.h>
+#include <mbedtls/base64.h>
+#include <stdio.h>
+#include <string.h>
 #include "LiveDecoder.h"
 #include "Playback.h"
 
@@ -16,7 +16,7 @@
 #define FOLLOW_UP_SECONDS 20u
 #endif
 
-// Provided by App.h
+// Provided by App.h / Display.h
 bool capture(int16_t* out, size_t count);
 float rms(const int16_t* p, size_t n);
 void drainMic();
@@ -41,9 +41,10 @@ static const char* failure(const char* label) {
 }
 
 static bool sendFrame(int op, const char* data, int n) {
-  if (!ws || !data || n <= 0) return false;
+  if (!ws || !connected || !data || n <= 0) return false;
   char* mutablePtr = const_cast<char*>(data);
-  return esp_transport_ws_send_raw(ws, ws_transport_opcodes_t(0x80 | op), mutablePtr, n, 4000) == n;
+  int sent = esp_transport_ws_send_raw(ws, ws_transport_opcodes_t(0x80 | op), mutablePtr, n, 4000);
+  return sent == n;
 }
 
 static bool message(const char* s) {
@@ -58,7 +59,8 @@ static void closeSession() {
   if (ws) {
     if (connected) {
       char code[2] = {3, static_cast<char>(232)};
-      sendFrame(8, code, 2);
+      char* mutablePtr = code;
+      esp_transport_ws_send_raw(ws, ws_transport_opcodes_t(0x80 | 8), mutablePtr, 2, 1000);
     }
     esp_transport_close(ws);
     esp_transport_destroy(ws);
@@ -142,7 +144,9 @@ static Event receive() {
       int len = min(n - 2, 123);
       memcpy(rawWhy, io + 2, len);
       rawWhy[len] = 0;
-      for (int i = 0; i < len; ++i) lowWhy[i] = static_cast<char>(tolower(static_cast<unsigned char>(rawWhy[i])));
+      for (int i = 0; i < len; ++i) {
+        lowWhy[i] = static_cast<char>(tolower(static_cast<unsigned char>(rawWhy[i])));
+      }
     }
     snprintf(lastCloseReason, sizeof(lastCloseReason), "%d:%s", code, rawWhy);
     Serial.printf("Gemini closed WS %d | %s\n", code, rawWhy);
@@ -153,8 +157,8 @@ static Event receive() {
       failure("GEMINI LIMIT");
       return Limit;
     }
-    if (strstr(lowWhy, "api key") || strstr(lowWhy, "api_key") || strstr(lowWhy, "permission_denied") ||
-        strstr(lowWhy, "unauthenticated")) {
+    if (strstr(lowWhy, "api key") || strstr(lowWhy, "api_key") ||
+        strstr(lowWhy, "permission_denied") || strstr(lowWhy, "unauthenticated")) {
       failure("CHECK API KEY");
       return Auth;
     }
@@ -176,6 +180,7 @@ static Event receive() {
   frameLeft -= n;
   if (frameLeft < 0 || !decoder.feed(io, static_cast<size_t>(n))) {
     frameLeft = 0;
+    decoder.beginTurn();
     return BadData;
   }
   if (frameLeft > 0 || !esp_transport_ws_get_fin_flag(ws)) return More;
@@ -200,6 +205,7 @@ static bool waitFor(Event expected) {
       case Limit:
         return fail("GEMINI LIMIT");
       case GoAway:
+        closeSession();
         return fail("SESSION EXPIRED");
       case Interrupted:
         Speaker::finish(true);
@@ -301,7 +307,7 @@ static bool connectLiveWithModel(const String& rawModel) {
 static bool sendPcmChunk(const int16_t* pcm, size_t samples) {
   if (!pcm || samples == 0 || samples > 480) return false;
   size_t rawBytes = samples * sizeof(int16_t);
-  char b64[1400];
+  static char b64[1100];
   size_t b64Len = 0;
   if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(b64), sizeof(b64) - 1, &b64Len,
                             reinterpret_cast<const unsigned char*>(pcm), rawBytes) != 0) {
@@ -329,7 +335,7 @@ static bool question(bool manual = false) {
   show("LISTENING", true);
   digitalWrite(LED_PIN, HIGH);
 
-  int16_t chunk[320];
+  static int16_t chunk[320];
   float noiseSum = 0.0f;
   for (int i = 0; i < 6; i++) {
     if (!capture(chunk, 320)) {
@@ -341,28 +347,40 @@ static bool question(bool manual = false) {
   }
   SpeechEnd vad(noiseSum / 6.0f);
 
-  message(startJSON);
+  if (!message(startJSON)) {
+    if (!connectLiveWithModel(cfgGeminiModel) || !message(startJSON)) {
+      digitalWrite(LED_PIN, LOW);
+      Speaker::finish(true);
+      return fail("SEND START ERR");
+    }
+  }
+
   uint32_t startedAt = millis();
   size_t totalSamples = 0;
-  bool ended = false;
+  bool sendFailed = false;
 
   while (millis() - startedAt < 10000u) {
     if (!capture(chunk, 320)) {
-      ended = true;
+      sendFailed = true;
       break;
     }
     float lvl = rms(chunk, 320);
     Screen::level(lvl);
     totalSamples += 320;
-    sendPcmChunk(chunk, 320);
-    if (vad.update(lvl, 320, totalSamples)) {
-      ended = true;
+    if (!sendPcmChunk(chunk, 320)) {
+      sendFailed = true;
       break;
     }
+    if (vad.update(lvl, 320, totalSamples)) break;
   }
-  (void)ended;
-  message(endJSON);
+
+  if (connected) message(endJSON);
   digitalWrite(LED_PIN, LOW);
+
+  if (sendFailed && !connected) {
+    Speaker::finish(true);
+    return fail("CONNECTION LOST");
+  }
 
   show("THINKING");
   if (!waitFor(TurnDone)) {
@@ -376,3 +394,4 @@ static bool question(bool manual = false) {
   return true;
 }
 }  // namespace Cloud
+
