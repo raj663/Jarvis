@@ -1,11 +1,19 @@
+
 #pragma once
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include "Face.h"
 
 #ifndef OLED_DRIVER_SH1106
 #define OLED_DRIVER_SH1106 1
+#endif
+
+#ifndef FACE_FPS
+#define FACE_FPS 12
 #endif
 
 #if OLED_DRIVER_SH1106
@@ -22,7 +30,7 @@ extern bool displayOK;
 namespace Screen {
 static Face::State view;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t fb[1024];
+static uint8_t fb[Face::BUFFER_BYTES];
 static TaskHandle_t animTask = nullptr;
 
 static void set(const char* text, Face::Mood mood) {
@@ -101,12 +109,13 @@ static void animate(void*) {
 
     portENTER_CRITICAL(&lock);
     Face::State state = view;
-    if (view.energy > 0) view.energy = static_cast<uint8_t>((static_cast<uint16_t>(view.energy) * 85u) / 100u);
+    if (view.energy > 0) {
+      view.energy = static_cast<uint8_t>((static_cast<uint16_t>(view.energy) * 85u) / 100u);
+    }
     portEXIT_CRITICAL(&lock);
 
 #if OLED_DRIVER_SH1106
     u8g2Panel.clearBuffer();
-    memset(fb, 0, sizeof(fb));
     renderer.draw(state, millis(), drawText);
     uint8_t* dst = u8g2Panel.getBufferPtr();
     size_t bufBytes = static_cast<size_t>(u8g2Panel.getBufferTileHeight()) * 128u;
@@ -116,7 +125,6 @@ static void animate(void*) {
       u8g2Panel.sendBuffer();
     }
 #else
-    memset(fb, 0, sizeof(fb));
     renderer.draw(state, millis(), drawText);
     presentBuffer();
 #endif
