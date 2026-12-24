@@ -1,4 +1,4 @@
- #pragma once
+#pragma once
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
@@ -123,6 +123,7 @@ struct Canvas {
     int size = titleLen <= 10 ? 2 : 1;
     int titleW = int(titleLen) * 6 * size;
     int l = (WIDTH - titleW) / 2;
+    if (l < 0) l = 0;
 
     if (m != Sleep || t < 1700) {
       text(l, size == 2 ? 0 : 4, s.title);
