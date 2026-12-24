@@ -66,7 +66,7 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: esp32-3.1.1-u8g2-v3-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
+          key: esp32-3.1.1-u8g2-v4-${{ hashFiles('.github/workflows/build-factory-bin.yml', '**/*.ino', '**/*.h', '**/*.zip') }}
 
       - name: Install ESP32 core & libraries
         run: |
@@ -92,20 +92,20 @@ jobs:
           mkdir -p build/sketch_stage build/out
 
           INO_SRC=""
-          for candidate in "./Jarvis.ino" "./JarvisGemini.ino"; do
+          for candidate in "./JarvisGemini.ino" "./Jarvis.ino"; do
             if [[ -f "$candidate" ]]; then
               INO_SRC="$candidate"
               break
             fi
           done
           if [[ -z "$INO_SRC" ]]; then
-            INO_SRC="$(find . -maxdepth 3 -name '*.ino' ! -path './build/*' | head -n 1)"
+            INO_SRC="$(find . -maxdepth 3 -iname '*.ino' ! -path './build/*' | head -n 1)"
           fi
           test -n "$INO_SRC" || { echo "No .ino file found in repo"; exit 1; }
 
           SRC_DIR="$(dirname "$INO_SRC")"
           INO_NAME="$(basename "$INO_SRC")"
-          SKETCH_NAME="${INO_NAME%.ino}"
+          SKETCH_NAME="JarvisGemini"
           SKETCH_DIR="build/sketch_stage/${SKETCH_NAME}"
           mkdir -p "$SKETCH_DIR"
 
@@ -114,6 +114,10 @@ jobs:
           root_headers=( ./*.h )
           if (( ${#src_files[@]} > 0 )); then cp "${src_files[@]}" "$SKETCH_DIR/"; fi
           if (( ${#root_headers[@]} > 0 )); then cp "${root_headers[@]}" "$SKETCH_DIR/"; fi
+          if [[ -f "${SKETCH_DIR}/${INO_NAME}" && "${INO_NAME}" != "JarvisGemini.ino" ]]; then
+            mv "${SKETCH_DIR}/${INO_NAME}" "${SKETCH_DIR}/JarvisGemini.ino"
+            INO_NAME="JarvisGemini.ino"
+          fi
 
           OLED_DRV="${{ inputs.oled_driver || '1' }}"
           VOL_PCT="${{ inputs.volume_percent || '25' }}"
@@ -131,13 +135,13 @@ jobs:
           fi
 
           echo "SKETCH_PATH=${SKETCH_DIR}/${INO_NAME}" >> "$GITHUB_ENV"
+          echo "OLED_DRV=${OLED_DRV}" >> "$GITHUB_ENV"
+          echo "WAKE_CFG=${WAKE_CFG}" >> "$GITHUB_ENV"
           ls -la "$SKETCH_DIR"
 
       - name: Compile sketch
         run: |
           set -e
-          OLED_DRV="${{ inputs.oled_driver || '1' }}"
-          WAKE_CFG="${{ inputs.wake_mode || '0' }}"
           arduino-cli compile \
             --fqbn esp32:esp32:esp32:FlashSize=4M,PartitionScheme=default \
             --warnings default \
@@ -149,10 +153,10 @@ jobs:
         shell: bash
         run: |
           set -e
-          BOOT_BIN=$(find build/out -name "*.bootloader.bin" | head -n 1)
-          PART_BIN=$(find build/out -name "*.partitions.bin" | head -n 1)
-          APP_BIN=$(find build/out -name "*.ino.bin" | head -n 1)
-          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | head -n 1)
+          BOOT_BIN=$(find build/out -name "*.bootloader.bin" | sort -r | head -n 1)
+          PART_BIN=$(find build/out -name "*.partitions.bin" | sort -r | head -n 1)
+          APP_BIN=$(find build/out -name "*.ino.bin" | sort -r | head -n 1)
+          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | sort -r | head -n 1)
 
           test -n "$BOOT_BIN" && test -f "$BOOT_BIN"
           test -n "$PART_BIN" && test -f "$PART_BIN"
