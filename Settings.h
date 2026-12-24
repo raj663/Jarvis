@@ -2,12 +2,20 @@
 #include <stdint.h>
 
 // --- USER PIN CONFIGURATION (ESP32 DevKit V1 - 30 Pin) ---
-constexpr int MIC_CLK = 26, MIC_WS = 25, MIC_DATA = 32;
-constexpr int AMP_CLK = 14, AMP_WS = 33, AMP_DATA = 27;
-constexpr int OLED_SDA = 4, OLED_SCL = 15;
-constexpr int LED_CMD_PIN = 18;   // Voice command / status LED (220R -> Anode, Cathode -> GND)
-constexpr int LED_PIN = 2;        // Built-in D2 / Mic listening LED
-constexpr int OLED_ADDRESS = 0x3C;
+#define MIC_CLK 26
+#define MIC_WS 25
+#define MIC_DATA 32
+
+#define AMP_CLK 14
+#define AMP_WS 33
+#define AMP_DATA 27
+
+#define OLED_SDA 4
+#define OLED_SCL 15
+
+#define LED_CMD_PIN 18   // Voice command / status LED (220R -> Anode, Cathode -> GND)
+#define LED_PIN 2        // Built-in D2 / Mic listening LED
+#define OLED_ADDRESS 0x3C
 
 // Keep 1 so the working SH1106 (U8g2) display & animation path is preserved
 #ifndef OLED_DRIVER_SH1106
