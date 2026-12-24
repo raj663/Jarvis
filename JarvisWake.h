@@ -40,6 +40,7 @@ static void reset() {
   used = 0;
   score = 0.0f;
   armed = false;
+  memset(&result, 0, sizeof(result));
 }
 
 static float lastScore() { return score; }
@@ -60,7 +61,9 @@ static bool begin() {
 }
 
 static Status feed(const int16_t *samples, size_t count) {
-  if (!armed || (count > 0 && !samples)) return Error;
+  if (!armed || labelIndex < 0 || labelIndex >= EI_CLASSIFIER_LABEL_COUNT || (count > 0 && !samples)) {
+    return Error;
+  }
   while (count > 0) {
     const size_t room = EI_CLASSIFIER_SLICE_SIZE - used;
     const size_t n = count < room ? count : room;
@@ -75,6 +78,7 @@ static Status feed(const int16_t *samples, size_t count) {
     signal.total_length = EI_CLASSIFIER_SLICE_SIZE;
     signal.get_data = readPcm;
 
+    memset(&result, 0, sizeof(result));
     EI_IMPULSE_ERROR err = run_classifier_continuous(&signal, &result, false);
     if (err != EI_IMPULSE_OK) {
       armed = false;
