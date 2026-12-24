@@ -107,13 +107,7 @@ static bool cloudConfigured() {
 
 static void configureTlsClient(WiFiClientSecure& client, uint32_t timeoutMs) {
 #if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-  extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
-  extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
-  if (x509_crt_bundle_end > x509_crt_bundle_start) {
-    client.setCACertBundle(x509_crt_bundle_start, size_t(x509_crt_bundle_end - x509_crt_bundle_start));
-  } else {
-    client.setInsecure();
-  }
+  client.setCACertBundle(esp_crt_bundle_attach);
 #else
   client.setInsecure();
 #endif
@@ -335,7 +329,7 @@ static void echoTest() {
   free(clip);
 }
 
-#include "GeminiLive.h"
+#include "Geminilive.h"
 
 static void setupPortalRoutes() {
   portal.on("/", HTTP_GET, []() {
@@ -596,26 +590,22 @@ static void startJarvis() {
       wifiDisconnects++;
       Serial.printf("Wi-Fi disconnected (reason=%d)\n", info.wifi_sta_disconnected.reason);
     } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-      Serial.println("Wi-Fi IP: " + WiFi.localIP().toString());
+      Serial.printf("Wi-Fi connected: %s\n", WiFi.localIP().toString().c_str());
     }
   });
 
   if (cloudConfigured()) {
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
-    WiFi.setTxPower(WIFI_POWER_15dBm);
-    WiFi.setAutoReconnect(true);
     WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
-    lastWifiAttemptMs = millis();
-    show("JOINING WI-FI");
-    for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(250);
     if (WiFi.status() == WL_CONNECTED) {
       syncClock();
 #if J_MODEL_AUTO_FETCH
       fetchAvailableModels(true);
 #endif
       setupPortalRoutes();
-      Serial.println("Connected! Portal IP: " + WiFi.localIP().toString());
     } else {
       startHotspotPortal();
     }
@@ -623,106 +613,18 @@ static void startJarvis() {
     startHotspotPortal();
   }
 
-  Serial.println("g talk | p sleep | d eye demo | s tone | m mic meter | e echo | t train | x erase | i info | c close session");
-#if ACTIVE_WAKE_TEMPLATE
-  if (trained && !hotspotActive) measureRoom();
-#endif
-  if (!hotspotActive) idle();
+  idle();
 }
 
 static void runJarvis() {
-  if (!hardware) { delay(1000); return; }
-  portal.handleClient();
-  if (hotspotActive) dnsServer.processNextRequest();
-  else maintainWiFi();
   updateCmdLed();
-
-  int cmd = Serial.read();
-  Cloud::idlePoll();
-  if (cmd == 'i') {
-    Serial.printf("Configured=%d WiFi=%d RSSI=%d Disc=%lu NTP=%d IP=%s Model=%s HTTP=%d Err=%s Heap=%u\n",
-                  cloudConfigured(), WiFi.status() == WL_CONNECTED,
-                  (WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0),
-                  (unsigned long)wifiDisconnects, timeSynced,
-                  (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "192.168.4.1"),
-                  cfgGeminiModel.c_str(), lastModelHttpCode, lastModelError.c_str(), ESP.getFreeHeap());
+  if (hotspotActive) {
+    dnsServer.processNextRequest();
+    portal.handleClient();
+  } else if (WiFi.status() == WL_CONNECTED) {
+    portal.handleClient();
+    Cloud::idlePoll();
+  } else {
+    maintainWiFi();
   }
-  if (cmd == 'c') { Cloud::closeSession(); Serial.println("Session closed."); }
-  if (cmd == 'p') {
-    asleep = !asleep; meter = false; Cloud::closeSession();
-    if (asleep) statusFace("PAUSED", Face::Sleep);
-    else { statusFace("HELLO", Face::Smile); delay(550); idle(); }
-    return;
-  }
-  if (asleep) { delay(24); return; }
-  if (cmd == 'd') { Cloud::closeSession(); demo(); idle(); return; }
-  if (cmd == 'm') meter = !meter;
-  if (cmd == 's') { chime(); idle(); return; }
-  if (cmd == 'e') { echoTest(); idle(); return; }
-  if (cmd == 'g') { ask(true); return; }
-
-#if ACTIVE_WAKE_TEMPLATE
-  if (cmd == 'x' || cmd == 't') {
-    if (cmd == 'x') {
-      Preferences p;
-      if (p.begin("jarvis", false)) { p.remove("v1"); p.end(); }
-      memset(&wake.bank, 0, sizeof wake.bank);
-      trained = false;
-    } else {
-      meter = false;
-      if (measureRoom()) training = 0;
-    }
-    idle();
-    return;
-  }
-#endif
-
-  if (hotspotActive) { delay(10); return; }
-  if (!capture(frame, 256)) { delay(100); return; }
-  float level = rms(frame, 256);
-  if (meter && millis() - lastLog > 250) { Serial.printf("RMS %.1f\n", level); lastLog = millis(); }
-
-#if ACTIVE_WAKE_TEMPLATE
-  if ((!trained || Cloud::paused) && training < 0) return;
-  if (training >= 0) {
-    Screen::level(level);
-    if (!take.add(frame, level)) return;
-    bool accepted = take.finish(wake);
-    if (!accepted) {
-      show(wake.peak < 4 ? "NO MIC SIGNAL" : "RETRY CLOSER");
-      delay(1400);
-      if (++retries >= 3) { training = -1; show("SEND t TO RETRY"); delay(1500); }
-      idle();
-      return;
-    }
-    retries = 0;
-    show("GOT IT");
-    delay(800);
-    static Templates::Bank pending;
-    pending.clips[training++] = wake.cur;
-    if (training == 3) {
-      wake.bank = pending;
-      Preferences p;
-      bool saved = false;
-      if (p.begin("jarvis", false)) {
-        saved = p.putBytes("v1", &wake.bank, sizeof wake.bank) == sizeof wake.bank;
-        p.end();
-      }
-      trained = true; training = -1;
-      show(saved ? "TRAINED" : "RAM ONLY");
-      delay(800);
-    }
-    idle();
-    return;
-  }
-  if (!wake.feed(frame, level)) return;
-  float score = wake.score();
-  wake.reset();
-  if (score <= MATCH_LIMIT) ask();
-#elif WAKE_MODE == 1 && EI_WAKE_READY
-  if (Cloud::paused) return;
-  auto status = JarvisWake::feed(frame, 256);
-  if (status == JarvisWake::Detected) ask();
-  if (status == JarvisWake::Error) { show("MODEL ERROR"); delay(1200); idle(); }
-#endif
 }
