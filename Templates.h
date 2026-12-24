@@ -98,7 +98,7 @@ struct Detector {
   static float median(const float *values, int n) {
     if (!values || n <= 0) return 0.0f;
     if (n > 160) n = 160;
-    float tmp[160] = {};
+    float tmp[160];
     for (int i = 0; i < n; i++) {
       float v = values[i];
       int j = i;
