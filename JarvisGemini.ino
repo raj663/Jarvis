@@ -19,5 +19,5 @@ void setup() {
 
 void loop() {
   runJarvis();
-  yield();
+  delay(1);
 }
