@@ -95,14 +95,15 @@ struct Detector {
   static float median(const float *values, int n) {
     if (!values || n <= 0) return 0.0f;
     if (n > 160) n = 160;
-    float tmp[160];
+    float tmp[160] = {};
     for (int i = 0; i < n; i++) {
+      float v = values[i];
       int j = i;
-      while (j > 0 && tmp[j - 1] > values[i]) {
+      while (j > 0 && tmp[j - 1] > v) {
         tmp[j] = tmp[j - 1];
         --j;
       }
-      tmp[j] = values[i];
+      tmp[j] = v;
     }
     return tmp[n / 2];
   }
@@ -160,7 +161,9 @@ struct Detector {
       b = a + int(L) - 1;
     }
 
-    cur.n = uint8_t(b - a + 1);
+    int len = b - a + 1;
+    if (len <= 0 || len > int(L)) return false;
+    cur.n = uint8_t(len);
     memmove(cur.f, all + a, cur.n * sizeof(Feature));
     return true;
   }
