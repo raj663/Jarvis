@@ -4,36 +4,39 @@
 #include <string.h>
 
 namespace Templates {
-constexpr unsigned B = 16, N = 256, L = 80;
+inline constexpr unsigned B = 16, N = 256, L = 80;
+
 struct Feature { int8_t x[B]; };
 struct Clip { Feature f[L]; uint8_t n = 0; };
 struct Bank { Clip clips[3]; };
-static float coeff[B * 2], window[N];
 
-static void init() {
+inline float coeff[B * 2] = {};
+inline float window[N] = {};
+
+inline void init() {
   constexpr float pi = 3.14159265f;
-  for (int k = 0; k < B * 2; k++) {
-    float hz = 180.0f * powf(6600.0f / 180.0f, float(k) / 31.0f);
+  for (int k = 0; k < static_cast<int>(B * 2); k++) {
+    float hz = 180.0f * powf(6600.0f / 180.0f, static_cast<float>(k) / 31.0f);
     coeff[k] = 2.0f * cosf(2.0f * pi * hz / 16000.0f);
   }
-  for (int i = 0; i < N; i++) {
-    window[i] = 0.5f - 0.5f * cosf(2.0f * pi * float(i) / float(N - 1));
+  for (int i = 0; i < static_cast<int>(N); i++) {
+    window[i] = 0.5f - 0.5f * cosf(2.0f * pi * static_cast<float>(i) / static_cast<float>(N - 1));
   }
 }
 
-static void features(const int16_t *p, Feature &f) {
+inline void features(const int16_t *p, Feature &f) {
   memset(&f, 0, sizeof(f));
   if (!p) return;
 
   float x[N], b[B] = {}, mean = 0.0f, ss = 0.0f;
-  for (int i = 0; i < N; i++) {
-    float prev = (i > 0) ? float(p[i - 1]) : float(p[0]);
-    x[i] = window[i] * (float(p[i]) - 0.93f * prev);
+  for (int i = 0; i < static_cast<int>(N); i++) {
+    float prev = (i > 0) ? static_cast<float>(p[i - 1]) : static_cast<float>(p[0]);
+    x[i] = window[i] * (static_cast<float>(p[i]) - 0.93f * prev);
   }
 
-  for (int k = 0; k < B * 2; k++) {
+  for (int k = 0; k < static_cast<int>(B * 2); k++) {
     float u = 0.0f, v = 0.0f;
-    for (int i = 0; i < N; i++) {
+    for (int i = 0; i < static_cast<int>(N); i++) {
       float t = x[i] + coeff[k] * u - v;
       v = u;
       u = t;
@@ -43,7 +46,7 @@ static void features(const int16_t *p, Feature &f) {
 
   for (unsigned k = 0; k < B; k++) {
     b[k] = logf(fmaxf(1.0f, b[k]));
-    mean += b[k] / float(B);
+    mean += b[k] / static_cast<float>(B);
   }
   for (unsigned k = 0; k < B; k++) {
     b[k] -= mean;
@@ -55,11 +58,11 @@ static void features(const int16_t *p, Feature &f) {
     float val = b[k] * scale;
     if (val > 127.0f) val = 127.0f;
     if (val < -128.0f) val = -128.0f;
-    f.x[k] = int8_t(val);
+    f.x[k] = static_cast<int8_t>(val);
   }
 }
 
-static float distance(const Clip &a, const Clip &b) {
+inline float distance(const Clip &a, const Clip &b) {
   if (a.n < 12 || a.n > L || b.n < 12 || b.n > L) return 2.0f;
   if (a.n > 2 * b.n || b.n > 2 * a.n) return 2.0f;
 
@@ -67,20 +70,20 @@ static float distance(const Clip &a, const Clip &b) {
   for (unsigned j = 0; j <= L; j++) prev[j] = 1000.0f;
   prev[0] = 0.0f;
 
-  for (int i = 1; i <= a.n; i++) {
+  for (int i = 1; i <= static_cast<int>(a.n); i++) {
     now[0] = 1000.0f;
-    for (int j = 1; j <= b.n; j++) {
+    for (int j = 1; j <= static_cast<int>(b.n); j++) {
       int d = 0;
       for (unsigned k = 0; k < B; k++) {
-        int u = int(a.f[i - 1].x[k]) - int(b.f[j - 1].x[k]);
+        int u = static_cast<int>(a.f[i - 1].x[k]) - static_cast<int>(b.f[j - 1].x[k]);
         d += u * u;
       }
       float step = fminf(prev[j - 1], 0.09f + fminf(prev[j], now[j - 1]));
-      now[j] = float(d) / 20000.0f + step;
+      now[j] = static_cast<float>(d) / 20000.0f + step;
     }
-    memcpy(prev, now, (b.n + 1) * sizeof(float));
+    memcpy(prev, now, (static_cast<size_t>(b.n) + 1) * sizeof(float));
   }
-  return prev[b.n] * 2.0f / float(a.n + b.n);
+  return prev[b.n] * 2.0f / static_cast<float>(a.n + b.n);
 }
 
 struct Detector {
@@ -153,17 +156,17 @@ struct Detector {
     if (b + 1 < n) ++b;
     if (b - a + 1 < 12) return false;
 
-    if (b - a + 1 > int(L)) {
-      int start = center - int(L) / 2;
+    if (b - a + 1 > static_cast<int>(L)) {
+      int start = center - static_cast<int>(L) / 2;
       if (start < a) start = a;
-      if (start + int(L) - 1 > b) start = b - int(L) + 1;
+      if (start + static_cast<int>(L) - 1 > b) start = b - static_cast<int>(L) + 1;
       a = start;
-      b = a + int(L) - 1;
+      b = a + static_cast<int>(L) - 1;
     }
 
     int len = b - a + 1;
-    if (len <= 0 || len > int(L)) return false;
-    cur.n = uint8_t(len);
+    if (len <= 0 || len > static_cast<int>(L)) return false;
+    cur.n = static_cast<uint8_t>(len);
     memmove(cur.f, all + a, cur.n * sizeof(Feature));
     return true;
   }
@@ -182,7 +185,7 @@ struct Detector {
     quiet = (level < floor * 1.50f) ? (quiet + 1) : 0;
     if (cur.n < L && quiet < 10) return false;
     if (crop(cur.f, levels, cur.n, floor)) return true;
-    if (cur.n == L) calibrate(levels + L - 64);
+    if (cur.n == L && L >= 64) calibrate(levels + L - 64);
     reset();
     return false;
   }
