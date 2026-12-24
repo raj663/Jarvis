@@ -16,6 +16,11 @@
 #define FOLLOW_UP_SECONDS 20u
 #endif
 
+// Provided by App.h
+bool capture(int16_t* out, size_t count);
+float rms(const int16_t* p, size_t n);
+void drainMic();
+
 namespace Cloud {
 using namespace Live;
 
@@ -197,6 +202,7 @@ static bool waitFor(Event expected) {
       case GoAway:
         return fail("SESSION EXPIRED");
       case Interrupted:
+        Speaker::finish(true);
         return fail("INTERRUPTED");
       case BadData:
         return fail("REPLY FORMAT");
@@ -289,6 +295,84 @@ static bool connectLiveWithModel(const String& rawModel) {
     closeSession();
     return false;
   }
+  return true;
+}
+
+static bool sendPcmChunk(const int16_t* pcm, size_t samples) {
+  if (!pcm || samples == 0 || samples > 480) return false;
+  size_t rawBytes = samples * sizeof(int16_t);
+  char b64[1400];
+  size_t b64Len = 0;
+  if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(b64), sizeof(b64) - 1, &b64Len,
+                            reinterpret_cast<const unsigned char*>(pcm), rawBytes) != 0) {
+    return false;
+  }
+  b64[b64Len] = 0;
+
+  size_t startLen = strlen(audioStart);
+  size_t endLen = strlen(audioEnd);
+  if (startLen + b64Len + endLen >= sizeof(io)) return false;
+
+  memcpy(io, audioStart, startLen);
+  memcpy(io + startLen, b64, b64Len);
+  memcpy(io + startLen + b64Len, audioEnd, endLen);
+  return sendFrame(1, io, static_cast<int>(startLen + b64Len + endLen));
+}
+
+static bool question(bool manual = false) {
+  (void)manual;
+  if (!connected && !connectLiveWithModel(cfgGeminiModel)) return false;
+  if (!Speaker::begin()) return fail("AUDIO INIT");
+
+  decoder.beginTurn();
+  drainMic();
+  show("LISTENING", true);
+  digitalWrite(LED_PIN, HIGH);
+
+  int16_t chunk[320];
+  float noiseSum = 0.0f;
+  for (int i = 0; i < 6; i++) {
+    if (!capture(chunk, 320)) {
+      digitalWrite(LED_PIN, LOW);
+      Speaker::finish(true);
+      return fail("MIC READ ERROR");
+    }
+    noiseSum += rms(chunk, 320);
+  }
+  SpeechEnd vad(noiseSum / 6.0f);
+
+  message(startJSON);
+  uint32_t startedAt = millis();
+  size_t totalSamples = 0;
+  bool ended = false;
+
+  while (millis() - startedAt < 10000u) {
+    if (!capture(chunk, 320)) {
+      ended = true;
+      break;
+    }
+    float lvl = rms(chunk, 320);
+    Screen::level(lvl);
+    totalSamples += 320;
+    sendPcmChunk(chunk, 320);
+    if (vad.update(lvl, 320, totalSamples)) {
+      ended = true;
+      break;
+    }
+  }
+  (void)ended;
+  message(endJSON);
+  digitalWrite(LED_PIN, LOW);
+
+  show("THINKING");
+  if (!waitFor(TurnDone)) {
+    Speaker::finish(true);
+    return false;
+  }
+
+  lastDone = millis();
+  bool ok = Speaker::finish(false);
+  if (!ok) return fail("PLAYBACK ERR");
   return true;
 }
 }  // namespace Cloud
