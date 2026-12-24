@@ -11,6 +11,7 @@
 #include <esp_log.h>
 #include <esp_crt_bundle.h>
 #include <mbedtls/base64.h>
+#include <time.h>
 #include "Settings.h"
 
 #ifndef OLED_DRIVER_SH1106
@@ -61,10 +62,15 @@ static String ledCmdMode = "off"; // on, off, blink
 static unsigned long lastLedBlink = 0;
 static bool ledBlinkState = false;
 
-static constexpr int MAX_FETCHED_MODELS = 16;
+static constexpr int MAX_FETCHED_MODELS = 20;
 static String fetchedModels[MAX_FETCHED_MODELS];
 static int fetchedModelCount = 0;
 static uint32_t lastModelFetchMs = 0;
+static int lastModelHttpCode = 0;
+static String lastModelError = "";
+static bool timeSynced = false;
+static uint32_t wifiDisconnects = 0;
+static uint32_t lastWifiAttemptMs = 0;
 
 bool displayOK = false;
 static bool hardware = false, meter = false;
@@ -99,6 +105,21 @@ static bool cloudConfigured() {
   return cfgWifiSsid.length() > 0 && cfgGeminiKey.length() > 0;
 }
 
+static void configureTlsClient(WiFiClientSecure& client, uint32_t timeoutMs) {
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+  extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+  extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
+  if (x509_crt_bundle_end > x509_crt_bundle_start) {
+    client.setCACertBundle(x509_crt_bundle_start, size_t(x509_crt_bundle_end - x509_crt_bundle_start));
+  } else {
+    client.setInsecure();
+  }
+#else
+  client.setInsecure();
+#endif
+  client.setTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 5);
+}
+
 static void loadConfig() {
   Preferences p;
   if (p.begin("jarvis_cfg", true)) {
@@ -131,26 +152,45 @@ static void saveConfig(const String& ssid, const String& pass, const String& gke
   cfgGeminiModel = cleanModel;
 }
 
+static void syncClock() {
+  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+  for (int i = 0; i < 20; i++) {
+    if (time(nullptr) > 1700000000) {
+      timeSynced = true;
+      return;
+    }
+    delay(200);
+  }
+  timeSynced = (time(nullptr) > 1700000000);
+}
+
 static bool fetchAvailableModels(bool autoSelectIfNeeded = true) {
-  if (cfgGeminiKey.length() == 0 || WiFi.status() != WL_CONNECTED) return false;
+  lastModelError = "";
+  lastModelHttpCode = 0;
+  if (cfgGeminiKey.length() == 0) {
+    lastModelError = "missing_api_key";
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    lastModelError = "wifi_not_connected";
+    return false;
+  }
 
   WiFiClientSecure client;
-#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-  extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
-  extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
-  client.setCACertBundle(x509_crt_bundle_start, size_t(x509_crt_bundle_end - x509_crt_bundle_start));
-#else
-  client.setInsecure();
-#endif
-  client.setTimeout(MODEL_FETCH_TIMEOUT_MS / 1000);
+  configureTlsClient(client, MODEL_FETCH_TIMEOUT_MS);
 
   String url = String(J_MODELS_URL) + "?key=" + cfgGeminiKey;
   HTTPClient http;
-  if (!http.begin(client, url)) return false;
+  if (!http.begin(client, url)) {
+    lastModelError = "http_begin_failed";
+    return false;
+  }
   http.setTimeout(MODEL_FETCH_TIMEOUT_MS);
 
   int code = http.GET();
+  lastModelHttpCode = code;
   if (code != HTTP_CODE_OK) {
+    lastModelError = "http_" + String(code);
     Serial.printf("Model fetch failed: HTTP %d\n", code);
     http.end();
     return false;
@@ -340,7 +380,9 @@ static void setupPortalRoutes() {
     }
     list += "]";
     String json = "{\"ok\":" + String(ok ? "true" : "false") +
-                  ",\"activeModel\":\"" + jsonEscape(cfgGeminiModel) +
+                  ",\"httpCode\":" + String(lastModelHttpCode) +
+                  ",\"error\":\"" + jsonEscape(lastModelError) +
+                  "\",\"activeModel\":\"" + jsonEscape(cfgGeminiModel) +
                   "\",\"models\":" + list + "}";
     portal.send(200, "application/json", json);
   });
@@ -388,13 +430,19 @@ static void setupPortalRoutes() {
   portal.on("/status", HTTP_GET, []() {
     String ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
     String json = "{\"wifi\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
+                  ",\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) +
+                  ",\"disconnects\":" + String(wifiDisconnects) +
+                  ",\"timeSynced\":" + String(timeSynced ? "true" : "false") +
                   ",\"ip\":\"" + jsonEscape(ip) +
                   "\",\"model\":\"" + jsonEscape(cfgGeminiModel) +
+                  "\",\"modelHttp\":" + String(lastModelHttpCode) +
+                  ",\"modelError\":\"" + jsonEscape(lastModelError) +
                   "\",\"fetchedCount\":" + String(fetchedModelCount) +
                   ",\"led18\":\"" + jsonEscape(ledCmdMode) +
                   "\",\"display\":" + String(displayOK ? "true" : "false") +
                   ",\"connected\":" + String(Cloud::connected ? "true" : "false") +
                   ",\"paused\":" + String(Cloud::paused ? "true" : "false") +
+                  ",\"heap\":" + String(ESP.getFreeHeap()) +
                   ",\"lastError\":\"" + jsonEscape(String(Cloud::lastError)) +
                   "\",\"wsClose\":\"" + jsonEscape(String(Cloud::lastCloseReason)) + "\"}";
     portal.send(200, "application/json", json);
@@ -414,16 +462,34 @@ static void setupPortalRoutes() {
 }
 
 static void startHotspotPortal() {
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   IPAddress apIP(192, 168, 4, 1);
   WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
   WiFi.softAP("Jarvis-ESP32-Setup");
+  dnsServer.stop();
   dnsServer.start(53, "*", apIP);
   hotspotActive = true;
   setupPortalRoutes();
   show("AP 192.168.4.1");
   Serial.println("Setup Hotspot active: Jarvis-ESP32-Setup -> http://192.168.4.1");
   chime();
+}
+
+static void maintainWiFi() {
+  if (hotspotActive || cfgWifiSsid.length() == 0) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!timeSynced && time(nullptr) > 1700000000) timeSynced = true;
+    return;
+  }
+  uint32_t now = millis();
+  if (now - lastWifiAttemptMs < 8000) return;
+  lastWifiAttemptMs = now;
+  wifiDisconnects++;
+  Serial.printf("Wi-Fi reconnect #%lu...\n", (unsigned long)wifiDisconnects);
+  WiFi.disconnect();
+  WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
 }
 
 #if ACTIVE_WAKE_TEMPLATE
@@ -462,10 +528,13 @@ static void idle() {
 static void ask(bool manual = false) {
   if (!Cloud::allowed(manual)) { if (manual) idle(); return; }
   if (!cloudConfigured()) { show("AP 192.168.4.1"); chime(); echoTest(); idle(); return; }
-  if (WiFi.status() != WL_CONNECTED) { WiFi.reconnect(); show("CHECK WI-FI"); delay(1300); idle(); return; }
-  if (time(nullptr) < 1700000000) { show("WAIT FOR CLOCK"); delay(1800); idle(); return; }
+  if (WiFi.status() != WL_CONNECTED) { maintainWiFi(); show("CHECK WI-FI"); delay(1300); idle(); return; }
+  if (!timeSynced && time(nullptr) < 1700000000) syncClock();
   bool ok = Cloud::question(manual);
-  if (!ok) delay(2300);
+  if (!ok) {
+    Serial.printf("Cloud::question failed. lastError=%s wsClose=%s\n", Cloud::lastError, Cloud::lastCloseReason);
+    delay(1600);
+  }
   idle();
 }
 
@@ -522,15 +591,26 @@ static void startJarvis() {
   }
 #endif
 
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      wifiDisconnects++;
+      Serial.printf("Wi-Fi disconnected (reason=%d)\n", info.wifi_sta_disconnected.reason);
+    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      Serial.println("Wi-Fi IP: " + WiFi.localIP().toString());
+    }
+  });
+
   if (cloudConfigured()) {
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
+    lastWifiAttemptMs = millis();
     show("JOINING WI-FI");
-    for (int i = 0; i < 48 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+    for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
     if (WiFi.status() == WL_CONNECTED) {
-      WiFi.setSleep(false);
-      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      syncClock();
 #if J_MODEL_AUTO_FETCH
       fetchAvailableModels(true);
 #endif
@@ -554,15 +634,18 @@ static void runJarvis() {
   if (!hardware) { delay(1000); return; }
   portal.handleClient();
   if (hotspotActive) dnsServer.processNextRequest();
+  else maintainWiFi();
   updateCmdLed();
 
   int cmd = Serial.read();
   Cloud::idlePoll();
   if (cmd == 'i') {
-    Serial.printf("Configured=%d WiFi=%d IP=%s Model=%s Heap=%u\n",
+    Serial.printf("Configured=%d WiFi=%d RSSI=%d Disc=%lu NTP=%d IP=%s Model=%s HTTP=%d Err=%s Heap=%u\n",
                   cloudConfigured(), WiFi.status() == WL_CONNECTED,
+                  (WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0),
+                  (unsigned long)wifiDisconnects, timeSynced,
                   (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "192.168.4.1"),
-                  cfgGeminiModel.c_str(), ESP.getFreeHeap());
+                  cfgGeminiModel.c_str(), lastModelHttpCode, lastModelError.c_str(), ESP.getFreeHeap());
   }
   if (cmd == 'c') { Cloud::closeSession(); Serial.println("Session closed."); }
   if (cmd == 'p') {
@@ -643,4 +726,3 @@ static void runJarvis() {
   if (status == JarvisWake::Error) { show("MODEL ERROR"); delay(1200); idle(); }
 #endif
 }
-
