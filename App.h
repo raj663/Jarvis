@@ -1,3 +1,4 @@
+
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
@@ -9,7 +10,6 @@
 #include <ESP_I2S.h>
 #include <Preferences.h>
 #include <esp_log.h>
-#include <esp_crt_bundle.h>
 #include <mbedtls/base64.h>
 #include <time.h>
 #include "Settings.h"
@@ -74,6 +74,9 @@ static uint32_t lastWifiAttemptMs = 0;
 
 bool displayOK = false;
 static bool hardware = false, meter = false;
+static bool askPending = false;
+static bool demoPending = false;
+static bool rebootPending = false;
 static int16_t frame[256];
 static int32_t rx[512];
 static int16_t tx[1024];
@@ -106,11 +109,7 @@ static bool cloudConfigured() {
 }
 
 static void configureTlsClient(WiFiClientSecure& client, uint32_t timeoutMs) {
-#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-  client.setCACertBundle(esp_crt_bundle_attach);
-#else
   client.setInsecure();
-#endif
   client.setTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 5);
 }
 
@@ -331,6 +330,31 @@ static void echoTest() {
 
 #include "GeminiLive.h"
 
+static void saveWakeBank() {
+#if ACTIVE_WAKE_TEMPLATE
+  Preferences pref;
+  if (pref.begin("jarvis", false)) {
+    pref.putBytes("v1", &wake.bank, sizeof wake.bank);
+    pref.end();
+  }
+  trained = true;
+#endif
+}
+
+static void clearWakeBank() {
+#if ACTIVE_WAKE_TEMPLATE
+  Preferences pref;
+  if (pref.begin("jarvis", false)) {
+    pref.remove("v1");
+    pref.end();
+  }
+  memset(&wake.bank, 0, sizeof wake.bank);
+  trained = false;
+  training = -1;
+  take.clear();
+#endif
+}
+
 static void setupPortalRoutes() {
   portal.on("/", HTTP_GET, []() {
     String optionsHtml;
@@ -360,7 +384,9 @@ static void setupPortalRoutes() {
                   "<p>Display Mood: <a href='/face?mood=rest'>REST</a> | <a href='/face?mood=listen'>LISTEN</a> | "
                   "<a href='/face?mood=think'>THINK</a> | <a href='/face?mood=talk'>TALK</a> | "
                   "<a href='/face?mood=smile'>SMILE</a> | <a href='/face?mood=sleep'>SLEEP</a> | <a href='/face?mood=demo'>DEMO</a></p>"
-                  "<p>Action: <a href='/models'>Auto-Fetch Models</a> | <a href='/ask'>Talk Now</a> | <a href='/status'>Status JSON</a></p>"
+                  "<p>Wake: <a href='/train'>Train 3x Jarvis</a> | <a href='/reset-wake'>Reset Wake</a></p>"
+                  "<p>Action: <a href='/models'>Auto-Fetch Models</a> | <a href='/ask'>Talk Now</a> | "
+                  "<a href='/status'>Status JSON</a> | <a href='/reboot'>Reboot</a></p>"
                   "</body></html>";
     portal.send(200, "text/html", html);
   });
@@ -389,9 +415,31 @@ static void setupPortalRoutes() {
     if (m.length() == 0) m = portal.arg("gmodel_select");
     s.trim(); k.trim(); m.trim();
     saveConfig(s, pw, k, m);
+    rebootPending = true;
     portal.send(200, "text/html", "<h3>Saved! Rebooting ESP32...</h3>");
-    delay(600);
-    ESP.restart();
+  });
+
+  portal.on("/reboot", HTTP_GET, []() {
+    rebootPending = true;
+    portal.send(200, "application/json", "{\"rebooting\":true}");
+  });
+
+  portal.on("/train", HTTP_GET, []() {
+#if ACTIVE_WAKE_TEMPLATE
+    training = 0;
+    retries = 0;
+    take.clear();
+    show("1/3 SAY JARVIS", true);
+    portal.send(200, "application/json", "{\"training\":true,\"step\":1}");
+#else
+    portal.send(400, "application/json", "{\"error\":\"template wake disabled\"}");
+#endif
+  });
+
+  portal.on("/reset-wake", HTTP_GET, []() {
+    clearWakeBank();
+    show("WAKE RESET");
+    portal.send(200, "application/json", "{\"wakeTrained\":false}");
   });
 
   portal.on("/led", HTTP_GET, []() {
@@ -411,8 +459,8 @@ static void setupPortalRoutes() {
     else if (mood == "smile") statusFace("READY", Face::Smile, false);
     else if (mood == "sleep") statusFace("SLEEP", Face::Sleep, false);
     else if (mood == "demo") {
-      portal.send(200, "application/json", "{\"face\":\"demo\"}");
-      demo();
+      demoPending = true;
+      portal.send(202, "application/json", "{\"face\":\"demo_queued\"}");
       return;
     } else {
       portal.send(400, "application/json", "{\"error\":\"unknown mood\"}");
@@ -436,15 +484,20 @@ static void setupPortalRoutes() {
                   "\",\"display\":" + String(displayOK ? "true" : "false") +
                   ",\"connected\":" + String(Cloud::connected ? "true" : "false") +
                   ",\"paused\":" + String(Cloud::paused ? "true" : "false") +
+                  ",\"askPending\":" + String(askPending ? "true" : "false") +
+                  ",\"wakeTrained\":" + String(trained ? "true" : "false") +
+                  ",\"trainingStep\":" + String(training >= 0 ? training + 1 : 0) +
+                  ",\"uptimeSec\":" + String(millis() / 1000) +
                   ",\"heap\":" + String(ESP.getFreeHeap()) +
+                  ",\"minHeap\":" + String(ESP.getMinFreeHeap()) +
                   ",\"lastError\":\"" + jsonEscape(String(Cloud::lastError)) +
                   "\",\"wsClose\":\"" + jsonEscape(String(Cloud::lastCloseReason)) + "\"}";
     portal.send(200, "application/json", json);
   });
 
   portal.on("/ask", HTTP_GET, []() {
-    portal.send(200, "application/json", "{\"status\":\"triggered\"}");
-    Cloud::question(true);
+    askPending = true;
+    portal.send(202, "application/json", "{\"status\":\"queued\"}");
   });
 
   portal.onNotFound([]() {
@@ -530,6 +583,56 @@ static void ask(bool manual = false) {
     delay(1600);
   }
   idle();
+}
+
+static void processWakeTemplate() {
+#if ACTIVE_WAKE_TEMPLATE
+  if (!hardware || hotspotActive) return;
+  if (!capture(frame, 256)) return;
+  float lvl = rms(frame, 256);
+  Screen::level(lvl);
+
+  if (training >= 0) {
+    if (take.add(frame, lvl)) {
+      if (take.finish(wake)) {
+        wake.bank.clips[training] = wake.cur;
+        retries = 0;
+        training++;
+        if (training >= 3) {
+          training = -1;
+          saveWakeBank();
+          chime();
+          show("WAKE SAVED");
+          delay(900);
+          idle();
+        } else {
+          take.clear();
+          show(training == 1 ? "2/3 SAY JARVIS" : "3/3 SAY JARVIS", true);
+        }
+      } else if (++retries >= 3) {
+        training = -1;
+        retries = 0;
+        take.clear();
+        show("TRAIN FAILED");
+        delay(900);
+        idle();
+      } else {
+        take.clear();
+      }
+    }
+    return;
+  }
+
+  if (trained && !Cloud::paused && wake.feed(frame, lvl)) {
+    float s = wake.score();
+    Serial.printf("Wake score=%.3f (limit=%.3f)\n", s, MATCH_LIMIT);
+    if (s <= MATCH_LIMIT) {
+      askPending = true;
+    } else {
+      wake.reset();
+    }
+  }
+#endif
 }
 
 static void initDisplayHardware() {
@@ -618,13 +721,46 @@ static void startJarvis() {
 
 static void runJarvis() {
   updateCmdLed();
+
+  if (rebootPending) {
+    delay(500);
+    ESP.restart();
+  }
+
   if (hotspotActive) {
     dnsServer.processNextRequest();
     portal.handleClient();
-  } else if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
     portal.handleClient();
     Cloud::idlePoll();
   } else {
     maintainWiFi();
   }
+
+  if (demoPending) {
+    demoPending = false;
+    demo();
+    idle();
+    return;
+  }
+
+  if (askPending) {
+    askPending = false;
+    ask(true);
+    return;
+  }
+
+  processWakeTemplate();
+
+  uint32_t now = millis();
+  if (now - lastLog >= 30000u) {
+    lastLog = now;
+    Serial.printf("[JARVIS] heap=%u minHeap=%u rssi=%d trained=%d\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+                  WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0, trained ? 1 : 0);
+  }
+  yield();
 }
