@@ -329,7 +329,7 @@ static void echoTest() {
   free(clip);
 }
 
-#include "Geminilive.h"
+#include "GeminiLive.h"
 
 static void setupPortalRoutes() {
   portal.on("/", HTTP_GET, []() {
