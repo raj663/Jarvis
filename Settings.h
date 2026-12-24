@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+
 // --- USER PIN CONFIGURATION (ESP32 DevKit V1 - 30 Pin) ---
 constexpr int MIC_CLK = 26, MIC_WS = 25, MIC_DATA = 32;
 constexpr int AMP_CLK = 14, AMP_WS = 33, AMP_DATA = 27;
@@ -38,23 +39,25 @@ constexpr int QUESTION_SECONDS = 7;
 #define WAKE_MODE 0
 #endif
 
+#ifndef EI_WAKE_READY
+#define EI_WAKE_READY 0
+#endif
+
 #if WAKE_MODE == 1
 #if defined(__has_include)
 #if __has_include(<Jarvis_inferencing.h>) && __has_include("JarvisWakeup.h")
 #include <Jarvis_inferencing.h>
 #include "JarvisWakeup.h"
+#undef EI_WAKE_READY
 #define EI_WAKE_READY 1
 static_assert(EI_CLASSIFIER_FREQUENCY == 16000, "Export a 16 kHz microphone model.");
 #elif __has_include(<Jarvis_inferencing.h>) && __has_include("JarvisWake.h")
 #include <Jarvis_inferencing.h>
 #include "JarvisWake.h"
+#undef EI_WAKE_READY
 #define EI_WAKE_READY 1
 static_assert(EI_CLASSIFIER_FREQUENCY == 16000, "Export a 16 kHz microphone model.");
-#else
-#define EI_WAKE_READY 0
 #endif
-#else
-#define EI_WAKE_READY 0
 #endif
 #endif
 
