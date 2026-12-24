@@ -49,7 +49,7 @@ static void level(float rms) {
 }
 
 static void drawText(int x, int y, const char* str) {
-  if (!str) return;
+  if (!str || !displayOK) return;
   size_t len = strnlen(str, 32);
   int size = len <= 10 ? 2 : 1;
 #if OLED_DRIVER_SH1106
@@ -66,7 +66,8 @@ static void drawText(int x, int y, const char* str) {
 static void presentBuffer() {
 #if OLED_DRIVER_SH1106
   uint8_t* dst = u8g2Panel.getBufferPtr();
-  if (dst) {
+  size_t bufBytes = size_t(u8g2Panel.getBufferTileHeight()) * 128u;
+  if (dst && bufBytes >= sizeof(fb)) {
     memcpy(dst, fb, sizeof(fb));
     u8g2Panel.sendBuffer();
   }
@@ -92,6 +93,11 @@ static void animate(void*) {
 #endif
 
   for (;;) {
+    if (!displayOK) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
     portENTER_CRITICAL(&lock);
     Face::State state = view;
     if (view.energy > 0) view.energy = uint8_t((uint16_t)view.energy * 85u / 100u);
@@ -99,11 +105,11 @@ static void animate(void*) {
 
 #if OLED_DRIVER_SH1106
     u8g2Panel.clearBuffer();
+    memset(fb, 0, sizeof(fb));
     renderer.draw(state, millis(), drawText);
     uint8_t* dst = u8g2Panel.getBufferPtr();
     size_t bufBytes = size_t(u8g2Panel.getBufferTileHeight()) * 128u;
     if (dst && bufBytes >= sizeof(fb)) {
-      // Merge canvas bits into U8g2's active page buffer before sendBuffer
       uint8_t* src = renderer.pixels;
       for (size_t i = 0; i < sizeof(fb); ++i) dst[i] |= src[i];
       u8g2Panel.sendBuffer();
@@ -120,7 +126,7 @@ static void animate(void*) {
 static void begin() {
   if (!displayOK || animTask) return;
   memset(fb, 0, sizeof(fb));
-  if (xTaskCreatePinnedToCore(animate, "eyes", 4096, nullptr, 1, &animTask, 1) != pdPASS) {
+  if (xTaskCreatePinnedToCore(animate, "eyes", 6144, nullptr, 1, &animTask, 1) != pdPASS) {
     animTask = nullptr;
     displayOK = false;
     Serial.println("Eye task unavailable. Check heap.");
@@ -142,7 +148,7 @@ static void statusFace(const char* label, Face::Mood mood, bool listening = fals
   uint32_t now = millis();
   if (strcmp(lastLabel, safeLabel) != 0 || lastMood != mood || (now - lastPrintMs) > 1500) {
     Serial.println(safeLabel);
-    strlcpy(lastLabel, safeLabel, sizeof(lastLabel));
+    snprintf(lastLabel, sizeof(lastLabel), "%s", safeLabel);
     lastMood = mood;
     lastPrintMs = now;
   }
