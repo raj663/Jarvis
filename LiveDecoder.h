@@ -1,8 +1,12 @@
 #pragma once
 #include <ArduinoJson.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
-#include <math.h>
+
+#ifndef END_PAUSE_MS
+#define END_PAUSE_MS 720
+#endif
 
 namespace Live {
 struct SpeechEnd {
@@ -30,15 +34,15 @@ struct SpeechEnd {
       quiet += n;
     }
     if (voiced >= 2048) heard = true;
-    return heard && elapsed >= 14400 && quiet >= 16u * END_PAUSE_MS && run == 0;
+    return heard && elapsed >= 14400 && quiet >= 16u * static_cast<size_t>(END_PAUSE_MS) && run == 0;
   }
 };
 
-static const char startJSON[] = "{\"realtimeInput\":{\"activityStart\":{}}}";
-static const char endJSON[] = "{\"realtimeInput\":{\"activityEnd\":{}}}";
-static const char audioStart[] =
+inline constexpr char startJSON[] = "{\"realtimeInput\":{\"activityStart\":{}}}";
+inline constexpr char endJSON[] = "{\"realtimeInput\":{\"activityEnd\":{}}}";
+inline constexpr char audioStart[] =
     "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"";
-static const char audioEnd[] = "\"}}}";
+inline constexpr char audioEnd[] = "\"}}}";
 
 enum Event { More, SetupOK, TurnDone, Blocked, Interrupted, Limit, Auth, GoAway, BadData };
 
@@ -47,8 +51,11 @@ struct Decoder {
   Sink sink = nullptr;
   explicit Decoder(Sink output) : sink(output) {}
 
-  char meta[4096];
-  int16_t pcm[480];
+  static constexpr size_t kMetaCap = 4096;
+  static constexpr size_t kPcmCap = 480;
+
+  char meta[kMetaCap];
+  int16_t pcm[kPcmCap];
   unsigned used = 0, count = 0, fieldLength = 0, bits = 0, acc = 0;
   int low = -1;
   bool quoted = false, esc = false, decoding = false, pad = false;
@@ -74,7 +81,7 @@ struct Decoder {
   }
 
   bool dataKey() const {
-    int j = int(used) - 1;
+    int j = static_cast<int>(used) - 1;
     while (j >= 0 && meta[j] <= ' ') j--;
     if (j < 0 || meta[j--] != ':') return false;
     while (j >= 0 && meta[j] <= ' ') j--;
@@ -96,7 +103,7 @@ struct Decoder {
     if (v < 0 || pad) return false;
 
     ++fieldLength;
-    acc = (acc << 6) | unsigned(v);
+    acc = (acc << 6) | static_cast<unsigned>(v);
     bits += 6;
     if (bits < 8) return true;
 
@@ -105,10 +112,10 @@ struct Decoder {
     if (low < 0) {
       low = b;
     } else {
-      pcm[count++] = int16_t(low | (b << 8));
+      if (count >= kPcmCap && !flush()) return false;
+      pcm[count++] = static_cast<int16_t>(low | (b << 8));
       low = -1;
       heard = true;
-      if (count >= 480 && !flush()) return false;
     }
     return true;
   }
@@ -147,7 +154,7 @@ struct Decoder {
         }
       }
 
-      if (used >= sizeof(meta) - 1) {
+      if (used >= kMetaCap - 1) {
         if (!decoding) {
           metaOverflowed = true;
           return false;
@@ -164,10 +171,12 @@ struct Decoder {
     metaOverflowed = false;
     if (quoted || decoding || used == 0) {
       used = 0;
+      low = -1;
       return BadData;
     }
     if (overflow) {
       used = 0;
+      low = -1;
       return More;
     }
 
@@ -175,7 +184,10 @@ struct Decoder {
     meta[used] = 0;
     auto error = deserializeJson(doc, meta, used);
     used = 0;
-    if (error) return BadData;
+    if (error) {
+      low = -1;
+      return BadData;
+    }
 
     if (doc["setupComplete"].is<JsonObject>()) return SetupOK;
     if (doc["goAway"].is<JsonObject>()) return GoAway;
